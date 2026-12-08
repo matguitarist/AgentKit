@@ -35,13 +35,14 @@ public struct AgentApp<Model>: Sendable {
     public var prepare: (@Sendable (_ command: String, _ values: [String: String], _ stdin: Bool) throws -> [String: String])?
     /// Fields that come first on a line of plain output, in this order.
     public var leadingKeys: [String]
-    /// The list a plain output shows one per line, when a result holds several.
-    public var listKeys: [String]
+    /// The lists a plain output shows one item per line. nil: the first list in the result. A result with none of
+    /// them prints as one record, with each nested list under its name.
+    public var listKeys: [String]?
 
     public init(name: String, command: String, tagline: String? = nil, mcpInstructions: String? = nil,
                 commands: [AgentCommand<Model>], socket: AgentSocket, verbs: [Verb] = [],
                 prepare: (@Sendable (String, [String: String], Bool) throws -> [String: String])? = nil,
-                leadingKeys: [String] = ["id", "title", "name"], listKeys: [String] = ["items"]) {
+                leadingKeys: [String] = ["id", "title", "name"], listKeys: [String]? = nil) {
         self.name = name
         self.command = command
         self.tagline = tagline ?? "drive \(name) from the shell."

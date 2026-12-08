@@ -189,7 +189,7 @@ extension AgentApp {
         // Text meant to be pasted, like release notes or help, prints as it is.
         if let markdown = object["markdown"] as? String { return markdown }
         // A list: one line per item.
-        for key in listKeys + object.keys.sorted() where listKeys.contains(key) || object.count <= 3 {
+        for key in listKeys ?? object.keys.sorted() {
             if let items = object[key] as? [JSONObject] {
                 return items.isEmpty ? "(none)" : items.map(line).joined(separator: "\n")
             }

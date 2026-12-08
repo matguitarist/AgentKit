@@ -76,6 +76,13 @@ struct HelpTests {
         #expect(app.plain(["markdown": "# Notes"]) == "# Notes")
         #expect(app.plain(["title": "Box", "count": 2]) == "title: Box  count: 2")
     }
+
+    @Test func namedListsLeaveOtherListsInTheRecord() {
+        var app = Sample.app()
+        app.listKeys = ["items"]
+        #expect(app.plain(["title": "Box", "parts": [["name": "screw"]]]) == "title: Box\nparts:\n  name: screw")
+        #expect(app.plain(["items": [["title": "Milk"]], "total": 1]) == "title: Milk")
+    }
 }
 
 @MainActor
