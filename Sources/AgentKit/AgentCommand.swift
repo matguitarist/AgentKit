@@ -1,0 +1,153 @@
+import Foundation
+
+public typealias JSONObject = [String: Any]
+
+/// One thing an agent can do in the app. Name it "<noun> <verb>": "tasks add". The command line, its help, and the
+/// MCP tools all read the same list, so a command added once shows everywhere.
+public struct AgentCommand<Model>: Sendable {
+    public struct Param: Sendable {
+        public enum Kind: String, Sendable { case string, integer, boolean }
+        public var name: String
+        public var kind: Kind
+        public var required: Bool
+        /// Given without its --name, right after the command: `tasks show 3f2a`.
+        public var positional: Bool
+        public var help: String
+
+        public init(name: String, kind: Kind = .string, required: Bool = false, positional: Bool = false, help: String) {
+            self.name = name
+            self.kind = kind
+            self.required = required
+            self.positional = positional
+            self.help = help
+        }
+    }
+
+    public var name: String
+    public var summary: String
+    public var params: [Param]
+    public var example: String
+    /// Only reads. Agents may run it without asking.
+    public var readOnly: Bool
+    /// Removes data or cannot be undone. Without --yes it only reports what it would do.
+    public var destructive: Bool
+    /// Runs inside the app, on the main actor, with its model, like a button in the window.
+    public var run: @MainActor @Sendable (AgentArgs, Model) throws -> Any
+
+    public init(name: String, summary: String, params: [Param] = [], example: String, readOnly: Bool = false,
+                destructive: Bool = false, run: @escaping @MainActor @Sendable (AgentArgs, Model) throws -> Any) {
+        self.name = name
+        self.summary = summary
+        self.params = params
+        self.example = example
+        self.readOnly = readOnly
+        self.destructive = destructive
+        self.run = run
+    }
+
+    /// The command's words: ["tasks", "add"].
+    var words: [String] { name.split(separator: " ").map(String.init) }
+}
+
+/// The values a command was called with, checked against its params.
+public struct AgentArgs: Sendable {
+    public var values: [String: String]
+
+    public init(values: [String: String]) {
+        self.values = values
+    }
+
+    public func string(_ name: String) -> String? { values[name] }
+
+    public func required(_ name: String) throws -> String {
+        guard let value = values[name], !value.isEmpty else { throw AgentError.usage("missing --\(name)") }
+        return value
+    }
+
+    public func int(_ name: String, default fallback: Int) throws -> Int {
+        guard let raw = values[name] else { return fallback }
+        guard let value = Int(raw) else { throw AgentError.usage("--\(name) must be a whole number, not \"\(raw)\"") }
+        return value
+    }
+
+    public func bool(_ name: String) throws -> Bool? {
+        guard let raw = values[name] else { return nil }
+        switch raw.lowercased() {
+        case "", "true", "yes", "1": return true
+        case "false", "no", "0": return false
+        default: throw AgentError.usage("--\(name) must be true or false, not \"\(raw)\"")
+        }
+    }
+
+    /// --yes was given: a destructive command may act.
+    public var confirmed: Bool { (try? bool("yes")) == true }
+}
+
+/// An error with a stable code an agent can branch on, a message that says how to fix it, and the exit code the
+/// command line returns.
+public struct AgentError: Error, Sendable {
+    public var code: String
+    public var message: String
+    public var exit: Int32
+
+    public init(code: String, message: String, exit: Int32) {
+        self.code = code
+        self.message = message
+        self.exit = exit
+    }
+
+    public static func usage(_ message: String) -> AgentError { AgentError(code: "usage", message: message, exit: 2) }
+    public static func notFound(_ message: String) -> AgentError { AgentError(code: "not_found", message: message, exit: 3) }
+    public static func invalid(_ message: String) -> AgentError { AgentError(code: "invalid", message: message, exit: 1) }
+    public static func unavailable(_ message: String) -> AgentError { AgentError(code: "app_unavailable", message: message, exit: 4) }
+    /// The owner hasn't turned command-line access on. Say where the switch is.
+    public static func turnedOff(_ message: String) -> AgentError { AgentError(code: "turned_off", message: message, exit: 5) }
+    /// The app is locked. Only the owner can unlock it, in its window.
+    public static func locked(_ message: String) -> AgentError { AgentError(code: "locked", message: message, exit: 6) }
+
+    /// The exit code for an error code that came back from the app.
+    public static func exitCode(for code: String) -> Int32 {
+        ["usage": 2, "not_found": 3, "app_unavailable": 4, "turned_off": 5, "locked": 6][code] ?? 1
+    }
+
+    public var json: JSONObject { ["ok": false, "error": ["code": code, "message": message]] }
+}
+
+public enum JSON {
+    public static func data(_ object: Any) -> Data {
+        (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
+    }
+
+    public static func string(_ object: Any) -> String {
+        String(decoding: data(object), as: UTF8.self)
+    }
+
+    public static func date(_ date: Date) -> String {
+        date.formatted(.iso8601)
+    }
+
+    /// The day alone, for what a person plans by day.
+    public static func day(_ date: Date) -> String {
+        date.formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day())
+    }
+}
+
+public enum AgentBinary {
+    /// The app's binary, with the ~/.local/bin link followed. Run from PATH, argv[0] is only the command's name, so
+    /// ask the system for the full path.
+    public static var url: URL {
+        var size: UInt32 = 0
+        _NSGetExecutablePath(nil, &size)
+        var buffer = [CChar](repeating: 0, count: Int(size))
+        let path = _NSGetExecutablePath(&buffer, &size) == 0
+            ? String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+            : CommandLine.arguments[0]
+        return URL(fileURLWithPath: path).resolvingSymlinksInPath()
+    }
+
+    /// The .app the binary is in, or nil when it runs outside one (a test, `swift run`).
+    public static var bundle: URL? {
+        let bundle = url.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        return bundle.pathExtension == "app" ? bundle : nil
+    }
+}

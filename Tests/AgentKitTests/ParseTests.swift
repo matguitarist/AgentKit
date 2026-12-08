@@ -1,0 +1,138 @@
+@testable import AgentKit
+import Foundation
+import Testing
+
+struct ParseTests {
+    let app = Sample.app()
+
+    func command(_ name: String) throws -> AgentCommand<Shelf> {
+        try #require(app.command(named: name))
+    }
+
+    @Test func optionsBooleansAndPositionals() throws {
+        #expect(try app.parse(["--title", "Milk", "--starred"], for: command("items add")) == ["title": "Milk", "starred": "true"])
+        #expect(try app.parse(["--starred", "false", "--title", "Milk"], for: command("items add")) == ["title": "Milk", "starred": "false"])
+        #expect(try app.parse(["Milk"], for: command("items show")) == ["id": "Milk"])
+    }
+
+    @Test func aMissingRequiredValueSaysWhatAndShowsTheExample() throws {
+        let error = try #require(throws: AgentError.self) { try app.parse([], for: command("items add")) }
+        #expect(error.code == "usage" && error.exit == 2)
+        #expect(error.message.contains("--title") && error.message.contains("shelf items add --title Milk"))
+    }
+
+    @Test func anUnknownOptionNamesTheHelp() throws {
+        let error = try #require(throws: AgentError.self) { try app.parse(["--colour", "red"], for: command("items add")) }
+        #expect(error.message.contains("shelf items add --help"))
+    }
+
+    @Test func yesOnlyForDestructiveCommands() throws {
+        #expect(try app.parse(["Milk", "--yes"], for: command("items delete")) == ["id": "Milk", "yes": "true"])
+        #expect(throws: AgentError.self) { try app.parse(["--title", "Milk", "--yes"], for: command("items add")) }
+    }
+
+    @Test func aValueOptionAtTheEndNeedsItsValue() throws {
+        #expect(throws: AgentError.self) { try app.parse(["--title"], for: command("items add")) }
+    }
+
+    @Test func argsReadNumbersAndBooleans() throws {
+        let args = AgentArgs(values: ["limit": "3", "flag": "no", "bad": "x"])
+        #expect(try args.int("limit", default: 50) == 3)
+        #expect(try args.int("missing", default: 50) == 50)
+        #expect(try args.bool("flag") == false)
+        #expect(throws: AgentError.self) { try args.int("bad", default: 0) }
+        #expect(throws: AgentError.self) { try args.bool("bad") }
+        #expect(!args.confirmed)
+    }
+}
+
+struct HelpTests {
+    let app = Sample.app()
+
+    @Test func helpListsEveryCommandAndTheExitCodes() {
+        let help = app.help([], json: false)
+        #expect(help.hasPrefix("shelf: drive Shelf from the shell."))
+        for command in Sample.commands { #expect(help.contains(command.name)) }
+        #expect(help.contains("6 locked"))
+    }
+
+    @Test func usageShowsTheSynopsis() throws {
+        let usage = app.usage(try #require(app.command(named: "items delete")))
+        #expect(usage.contains("shelf items delete <id> [--yes]"))
+        #expect(usage.contains("Example: shelf items delete Milk --yes"))
+    }
+
+    @Test func schemaMarksRequiredAndYes() throws {
+        let schema = app.schema(try #require(app.command(named: "items delete")))
+        let input = try #require(schema["inputSchema"] as? JSONObject)
+        #expect(input["required"] as? [String] == ["id"])
+        #expect((input["properties"] as? JSONObject)?["yes"] != nil)
+        #expect(schema["destructive"] as? Bool == true)
+    }
+
+    @Test func plainOutputPutsLeadingKeysFirst() {
+        #expect(app.plain(["items": [["title": "Milk", "id": "1", "done": true]]]) == "id: 1  title: Milk  done: yes")
+        #expect(app.plain(["items": [JSONObject]()]) == "(none)")
+        #expect(app.plain(["markdown": "# Notes"]) == "# Notes")
+        #expect(app.plain(["title": "Box", "count": 2]) == "title: Box  count: 2")
+    }
+}
+
+@MainActor
+struct CLITests {
+    @Test func aCommandGoesThroughTheTransportAndPrintsItsResult() throws {
+        let app = Sample.app()
+        var sent: JSONObject?
+        var printed: [String] = []
+        let code = app.run(["items", "add", "--title", "Milk", "--json"], out: { printed.append($0) }, err: { _ in }) { request, launch in
+            sent = try JSONSerialization.jsonObject(with: request) as? JSONObject
+            #expect(launch)
+            return JSON.data(["ok": true, "result": ["title": "Milk"]])
+        }
+        #expect(code == 0)
+        #expect(sent?["command"] as? String == "items add")
+        #expect(printed == [#"{"title":"Milk"}"#])
+    }
+
+    @Test func anErrorFromTheAppKeepsItsExitCode() {
+        let app = Sample.app()
+        var printed: [String] = []
+        let code = app.run(["status", "--json"], out: { printed.append($0) }, err: { _ in }) { _, _ in
+            JSON.data(AgentError.locked("Shelf is locked").json)
+        }
+        #expect(code == 6)
+        #expect(printed.first?.contains("\"locked\"") == true)
+    }
+
+    @Test func appFlagsOpenTheAppInstead() {
+        #expect(Sample.app().run(["-NSDocumentRevisionsDebugMode", "YES"], out: { _ in }, err: { _ in }) { _, _ in Data() } == nil)
+        #expect(Sample.app().run([], out: { _ in }, err: { _ in }) { _, _ in Data() } == nil)
+    }
+
+    @Test func noLaunchIsPassedOn() {
+        var launched: Bool?
+        _ = Sample.app().run(["status", "--no-launch"], out: { _ in }, err: { _ in }) { _, launch in
+            launched = launch
+            return JSON.data(["ok": true, "result": [:] as JSONObject])
+        }
+        #expect(launched == false)
+    }
+
+    @Test func aVerbRunsWithoutTheApp() {
+        var app = Sample.app()
+        app.verbs = [.init(name: "hook", summary: "Runs alone.") { args in Int32(args.count) }]
+        #expect(app.run(["hook", "a", "b"], out: { _ in }, err: { _ in }) { _, _ in Issue.record("sent"); return Data() } == 2)
+        #expect(app.help([], json: false).contains("hook"))
+    }
+
+    @Test func prepareChangesTheValuesBeforeTheyAreSent() throws {
+        var app = Sample.app()
+        app.prepare = { _, values, stdin in values.merging(["title": stdin ? "from stdin" : "by path"]) { _, new in new } }
+        var sent: JSONObject?
+        _ = app.run(["items", "add", "--title", "x"], out: { _ in }, err: { _ in }) { request, _ in
+            sent = try JSONSerialization.jsonObject(with: request) as? JSONObject
+            return JSON.data(["ok": true, "result": [:] as JSONObject])
+        }
+        #expect((sent?["args"] as? [String: String])?["title"] == "from stdin")
+    }
+}

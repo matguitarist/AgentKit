@@ -1,0 +1,222 @@
+import Foundation
+
+/// The app binary is also its command line. With a command after it, it runs that command against the running app
+/// and exits; without one, it opens the app.
+///   <command> help                         every command, with examples
+///   <command> tasks add --title "Milk"     run one command
+///   <command> tasks list --json            one JSON object on stdout
+///   <command> mcp                          an MCP server on stdin and stdout
+/// Exit codes: 0 ok, 1 error, 2 usage, 3 not found, 4 app not running, 5 access off, 6 locked.
+extension AgentApp {
+    /// Runs the command line when there is a command after the app's name, and returns its exit code; nil when the
+    /// app should open normally.
+    ///
+    ///     @main enum Main {
+    ///         static func main() {
+    ///             if let code = agent.runIfRequested() { exit(code) }
+    ///             MyApp.main()
+    ///         }
+    ///     }
+    public func runIfRequested(arguments: [String] = Array(CommandLine.arguments.dropFirst())) -> Int32? {
+        run(arguments, out: { print($0) }, err: { FileHandle.standardError.write(Data(($0 + "\n").utf8)) },
+            send: { try socket.send($0, launch: $1) })
+    }
+
+    /// The command line with its output and the way to the app given, for tests.
+    func run(_ arguments: [String], out: (String) -> Void, err: (String) -> Void,
+             send: (Data, Bool) throws -> Data) -> Int32? {
+        var words = arguments
+        // macOS and Xcode pass flags like -NSDocumentRevisionsDebugMode. Not ours.
+        guard let first = words.first, !first.hasPrefix("-") || ["--help", "-h", "--version"].contains(first) else { return nil }
+        let json = words.contains("--json")
+        words.removeAll { $0 == "--json" }
+        do {
+            switch first {
+            case "help", "--help", "-h":
+                out(help(Array(words.dropFirst()), json: json))
+                return 0
+            case "--version", "version":
+                out(json ? JSON.string(["version": version]) : "\(command) \(version)")
+                return 0
+            case "mcp":
+                serveMCP()
+                return 0
+            default:
+                if let verb = verbs.first(where: { $0.name == first }) { return verb.run(Array(words.dropFirst())) }
+                let result = try perform(words, send: send)
+                out(json ? JSON.string(result) : plain(result))
+                return 0
+            }
+        } catch let error as AgentError {
+            json ? out(JSON.string(error.json)) : err("\(command): \(error.message)")
+            return error.exit
+        } catch {
+            let error = AgentError.invalid(error.localizedDescription)
+            json ? out(JSON.string(error.json)) : err("\(command): \(error.message)")
+            return 1
+        }
+    }
+
+    /// The app's version. Through the ~/.local/bin link Bundle.main can't find Info.plist, so follow the link.
+    private var version: String {
+        let plist = AgentBinary.url.deletingLastPathComponent().deletingLastPathComponent().appending(path: "Info.plist")
+        return NSDictionary(contentsOf: plist)?["CFBundleShortVersionString"] as? String ?? "dev"
+    }
+
+    /// Sends one command to the app and returns its result, or throws its error.
+    func perform(_ words: [String], send: (Data, Bool) throws -> Data) throws -> Any {
+        // The longest command name that matches the first words: "tasks add" over "tasks".
+        guard let command = commands
+            .filter({ words.starts(with: $0.words) })
+            .max(by: { $0.words.count < $1.words.count }) else {
+            throw AgentError.usage("unknown command \"\(words.prefix(2).joined(separator: " "))\". Run `\(self.command) help`")
+        }
+        var rest = Array(words.dropFirst(command.words.count))
+        if rest.contains("--help") || rest.contains("-h") { return ["markdown": usage(command)] }
+        let launch = !rest.contains("--no-launch")
+        rest.removeAll { $0 == "--no-launch" }
+        var values = try parse(rest, for: command)
+        if let prepare { values = try prepare(command.name, values, true) }
+        return try result(of: send(JSON.data(["command": command.name, "args": values]), launch))
+    }
+
+    /// The result in an answer from the app, or its error thrown.
+    func result(of reply: Data) throws -> Any {
+        guard let object = try? JSONSerialization.jsonObject(with: reply) as? JSONObject else {
+            throw AgentError.invalid("the app sent no answer")
+        }
+        if object["ok"] as? Bool == true { return object["result"] ?? [:] }
+        let error = object["error"] as? JSONObject ?? [:]
+        let code = error["code"] as? String ?? "error"
+        throw AgentError(code: code, message: error["message"] as? String ?? "unknown error", exit: AgentError.exitCode(for: code))
+    }
+
+    /// --name value, --flag, and positional values, checked against the command's params.
+    public func parse(_ words: [String], for command: AgentCommand<Model>) throws -> [String: String] {
+        var values: [String: String] = [:]
+        var positional = command.params.filter(\.positional)
+        var index = 0
+        while index < words.count {
+            let word = words[index]
+            if word.hasPrefix("--") {
+                let name = String(word.dropFirst(2))
+                if name == "yes", command.destructive {
+                    values["yes"] = "true"
+                    index += 1
+                    continue
+                }
+                guard let param = command.params.first(where: { $0.name == name }) else {
+                    throw AgentError.usage("\(command.name) has no option --\(name). Run `\(self.command) \(command.name) --help`")
+                }
+                let next = index + 1 < words.count ? words[index + 1] : nil
+                if param.kind == .boolean, next.map({ $0.hasPrefix("--") || !["true", "false", "yes", "no"].contains($0.lowercased()) }) ?? true {
+                    values[name] = "true"
+                    index += 1
+                } else {
+                    guard let next else { throw AgentError.usage("--\(name) needs a value") }
+                    values[name] = next
+                    index += 2
+                }
+            } else {
+                guard !positional.isEmpty else {
+                    throw AgentError.usage("unexpected \"\(word)\". Run `\(self.command) \(command.name) --help`")
+                }
+                values[positional.removeFirst().name] = word
+                index += 1
+            }
+        }
+        for param in command.params where param.required && values[param.name] == nil {
+            throw AgentError.usage("missing \(param.positional ? "<\(param.name)>" : "--\(param.name)"). Example: \(command.example)")
+        }
+        return values
+    }
+
+    // MARK: Help
+
+    func help(_ words: [String], json: Bool) -> String {
+        if json { return JSON.string(["commands": commands.map(schema)]) }
+        if let command = command(named: words.joined(separator: " ")) { return usage(command) }
+        var lines = ["\(command): \(tagline) Every command takes --json.", ""]
+        let width = ((commands.map(\.name.count) + verbs.map(\.name.count)).max() ?? 0) + 2
+        for command in commands {
+            lines.append("  " + command.name.padding(toLength: width, withPad: " ", startingAt: 0) + command.summary)
+        }
+        if !verbs.isEmpty { lines.append("") }
+        for verb in verbs {
+            lines.append("  " + verb.name.padding(toLength: width, withPad: " ", startingAt: 0) + verb.summary)
+        }
+        lines += ["", "More: \(command) help <command>, \(command) help --json (every command as a schema).",
+                  "Exit codes: 0 ok, 1 error, 2 usage, 3 not found, 4 app not running, 5 access off, 6 locked."]
+        return lines.joined(separator: "\n")
+    }
+
+    public func usage(_ command: AgentCommand<Model>) -> String {
+        let synopsis = command.params.map { param in
+            let shown = param.positional ? "<\(param.name)>"
+                : param.kind == .boolean ? "--\(param.name)" : "--\(param.name) <\(param.kind.rawValue)>"
+            return " " + (param.required ? shown : "[\(shown)]")
+        }.joined() + (command.destructive ? " [--yes]" : "")
+        var lines = ["\(command.summary)", "", "  \(self.command) \(command.name)" + synopsis]
+        if !command.params.isEmpty { lines.append("") }
+        for param in command.params {
+            lines.append("  " + (param.positional ? param.name : "--" + param.name).padding(toLength: 14, withPad: " ", startingAt: 0) + param.help)
+        }
+        if command.destructive { lines.append("  --yes         do it. Without --yes it only shows what it would change") }
+        lines += ["", "Example: \(command.example)"]
+        return lines.joined(separator: "\n")
+    }
+
+    /// A command as JSON Schema, for `help --json` and MCP's tool list.
+    public func schema(_ command: AgentCommand<Model>) -> JSONObject {
+        var properties: JSONObject = [:]
+        for param in command.params {
+            properties[param.name] = ["type": param.kind.rawValue, "description": param.help]
+        }
+        if command.destructive {
+            properties["yes"] = ["type": "boolean", "description": "Do it. Without yes it only shows what it would change."]
+        }
+        return ["name": command.name, "description": command.summary + " Example: " + command.example,
+                "readOnly": command.readOnly, "destructive": command.destructive,
+                "inputSchema": ["type": "object", "properties": properties,
+                                "required": command.params.filter(\.required).map(\.name)]]
+    }
+
+    // MARK: Plain output
+
+    /// Short plain lines for people. Agents use --json.
+    func plain(_ result: Any) -> String {
+        guard let object = result as? JSONObject else { return "\(result)" }
+        // Text meant to be pasted, like release notes or help, prints as it is.
+        if let markdown = object["markdown"] as? String { return markdown }
+        // A list: one line per item.
+        for key in listKeys + object.keys.sorted() where listKeys.contains(key) || object.count <= 3 {
+            if let items = object[key] as? [JSONObject] {
+                return items.isEmpty ? "(none)" : items.map(line).joined(separator: "\n")
+            }
+        }
+        // One record: its fields on one line, then each nested list under its name.
+        var lines = [line(object.filter { !($0.value is [JSONObject]) })]
+        for (key, value) in object.filter({ $0.value is [JSONObject] }).sorted(by: { $0.key < $1.key }) {
+            let items = value as? [JSONObject] ?? []
+            lines.append("\(key):" + (items.isEmpty ? " (none)" : ""))
+            lines += items.map { "  " + line($0) }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func line(_ object: JSONObject) -> String {
+        object.keys.sorted { a, b in
+            (leadingKeys.firstIndex(of: a) ?? leadingKeys.count, a) < (leadingKeys.firstIndex(of: b) ?? leadingKeys.count, b)
+        }
+        .map { key in
+            let value = object[key]
+            // JSON booleans arrive as NSNumber; show them as yes and no.
+            if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return "\(key): \(number.boolValue ? "yes" : "no")"
+            }
+            if let value, value is JSONObject || value is [Any] { return "\(key): \(JSON.string(value))" }
+            return "\(key): \(value.map { "\($0)" } ?? "")"
+        }
+        .joined(separator: "  ")
+    }
+}
