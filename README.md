@@ -15,6 +15,8 @@ open, never a network port, and runs inside the app on the main actor, like a bu
   and inside an `around` (mark changes as the command line's).
 - **AgentSocket**: the socket. Created mode 0600, checks the caller's user id, opens the app in the background when
   it's closed, and only a test run (`APP_STORE`) may open a second copy.
+- **JSON**: `JSON.encode` and `JSON.isValid` check a value before it is written. A command that returns a `Date`, a
+  `URL` or a struct gets an `invalid` error naming the field, never a crash; a bare string or number is fine.
 - Exit codes: 0 ok, 1 error, 2 usage, 3 not found, 4 app not running, 5 access off, 6 locked.
 
 macOS 14 or later. No SwiftUI.

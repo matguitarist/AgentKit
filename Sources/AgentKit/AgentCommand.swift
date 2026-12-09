@@ -114,8 +114,48 @@ public struct AgentError: Error, Sendable {
 }
 
 public enum JSON {
+    /// The value as JSON, or `{}` when it isn't JSON. A command's result is checked with `encode` first, so this is
+    /// for values made of dictionaries, arrays, strings, numbers, booleans and NSNull.
     public static func data(_ object: Any) -> Data {
-        (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
+        (try? encode(object)) ?? Data("{}".utf8)
+    }
+
+    /// The value as JSON, a bare string or number included, or an `invalid` error naming the first part that isn't
+    /// JSON (a Date, URL, UUID, a struct). JSONSerialization raises an Objective-C exception for those, which no
+    /// `try` catches, so it is never called before `isValid`.
+    public static func encode(_ object: Any) throws -> Data {
+        guard isValid(object) else { throw notJSON(object) }
+        return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed])
+    }
+
+    /// The value can be written as JSON: dictionaries with string keys, arrays, strings, finite numbers, booleans,
+    /// NSNull, also alone at the top.
+    public static func isValid(_ object: Any) -> Bool {
+        // Wrapped in an array, a bare string or number is checked like any element.
+        JSONSerialization.isValidJSONObject([object])
+    }
+
+    /// The error for a value that isn't JSON, naming its first bad part: "tasks show: result.due (a Date) is not JSON".
+    static func notJSON(_ object: Any, from command: String? = nil) -> AgentError {
+        AgentError.invalid((command.map { "\($0): " } ?? "") + "\(problem(in: object, at: "result") ?? "the result") is not JSON. "
+            + "Return dictionaries, arrays, strings, numbers and booleans: JSON.date(_:) for a date, .path for a URL, .uuidString for a UUID")
+    }
+
+    /// Where the first value that isn't JSON sits, and its type: "result.due (a Date)".
+    static func problem(in object: Any, at path: String) -> String? {
+        if let dictionary = object as? [String: Any] {
+            for key in dictionary.keys.sorted() {
+                if let found = problem(in: dictionary[key]!, at: path + "." + key) { return found }
+            }
+            return nil
+        }
+        if let array = object as? [Any] {
+            for (index, element) in array.enumerated() {
+                if let found = problem(in: element, at: path + "[\(index)]") { return found }
+            }
+            return nil
+        }
+        return isValid(object) ? nil : "\(path) (a \(type(of: object)))"
     }
 
     public static func string(_ object: Any) -> String {
