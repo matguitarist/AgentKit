@@ -52,7 +52,8 @@ public final class AgentRouter<Model> {
             }
             guard let model = model() else { throw AgentError.unavailable("the app is still starting. Try again") }
             try gate(command, model)
-            let args = AgentArgs(values: object["args"] as? [String: String] ?? [:])
+            let args = AgentArgs(values: object["args"] as? [String: String] ?? [:],
+                                 positional: Set(command.params.filter(\.positional).map(\.name)))
             let result = try around(model) { try command.run(args, model) }
             // Checked here: a Date or a struct would raise an exception in JSONSerialization and end the app.
             guard JSON.isValid(result) else { throw JSON.notJSON(result, from: name) }

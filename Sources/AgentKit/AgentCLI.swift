@@ -154,9 +154,9 @@ extension AgentApp {
             }
             switch param.kind {
             case .integer where Int(value) == nil:
-                throw AgentError.usage("--\(param.name) must be a whole number, not \"\(value)\"")
+                throw AgentError.usage("\(param.positional ? "<\(param.name)>" : "--\(param.name)") must be a whole number, not \"\(value)\"")
             case .boolean where !Self.isBoolean(value):
-                throw AgentError.usage("--\(param.name) must be true or false, not \"\(value)\"")
+                throw AgentError.usage("\(param.positional ? "<\(param.name)>" : "--\(param.name)") must be true or false, not \"\(value)\"")
             default:
                 break
             }

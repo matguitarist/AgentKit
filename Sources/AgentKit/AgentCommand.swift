@@ -52,21 +52,25 @@ public struct AgentCommand<Model>: Sendable {
 /// The values a command was called with, checked against its params.
 public struct AgentArgs: Sendable {
     public var values: [String: String]
+    /// The params given without their --name (`tasks show 3f2a`), so a message names them `<id>`, not `--id`. The
+    /// router fills it from the command.
+    public var positional: Set<String>
 
-    public init(values: [String: String]) {
+    public init(values: [String: String], positional: Set<String> = []) {
         self.values = values
+        self.positional = positional
     }
 
     public func string(_ name: String) -> String? { values[name] }
 
     public func required(_ name: String) throws -> String {
-        guard let value = values[name], !value.isEmpty else { throw AgentError.usage("missing --\(name)") }
+        guard let value = values[name], !value.isEmpty else { throw AgentError.usage("missing \(label(name))") }
         return value
     }
 
     public func int(_ name: String, default fallback: Int) throws -> Int {
         guard let raw = values[name] else { return fallback }
-        guard let value = Int(raw) else { throw AgentError.usage("--\(name) must be a whole number, not \"\(raw)\"") }
+        guard let value = Int(raw) else { throw AgentError.usage("\(label(name)) must be a whole number, not \"\(raw)\"") }
         return value
     }
 
@@ -75,8 +79,13 @@ public struct AgentArgs: Sendable {
         switch raw.lowercased() {
         case "", "true", "yes", "1": return true
         case "false", "no", "0": return false
-        default: throw AgentError.usage("--\(name) must be true or false, not \"\(raw)\"")
+        default: throw AgentError.usage("\(label(name)) must be true or false, not \"\(raw)\"")
         }
+    }
+
+    /// How a message names a param: `<id>` for a positional one, `--title` for an option.
+    public func label(_ name: String) -> String {
+        positional.contains(name) ? "<\(name)>" : "--\(name)"
     }
 
     /// --yes was given: a destructive command may act.

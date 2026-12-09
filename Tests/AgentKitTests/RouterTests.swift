@@ -66,6 +66,18 @@ struct RouterTests {
         #expect(shelf.actor == "window")
     }
 
+    @Test func aMissingPositionalIsNamedWithoutDashes() throws {
+        let router = AgentRouter(app: Sample.app(), model: { shelf })
+        let answer = try reply(router, ["command": "items show", "args": [String: String]()])
+        #expect(code(answer) == "usage")
+        let message = (answer["error"] as? JSONObject)?["message"] as? String ?? ""
+        #expect(message.contains("missing <id>"), "\(message)")
+        #expect(!message.contains("--id"), "\(message)")
+        // An option keeps its dashes.
+        let added = try reply(router, ["command": "items add", "args": [String: String]()])
+        #expect(((added["error"] as? JSONObject)?["message"] as? String)?.contains("missing --title") == true)
+    }
+
     @Test func aCommandsOwnErrorComesBack() throws {
         let router = AgentRouter(app: Sample.app(), model: { shelf })
         #expect(code(try reply(router, ["command": "items show", "args": ["id": "Bread"]])) == "not_found")

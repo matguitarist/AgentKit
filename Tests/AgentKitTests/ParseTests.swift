@@ -56,6 +56,13 @@ struct ParseTests {
         #expect(throws: AgentError.self) { try args.bool("bad") }
         #expect(!args.confirmed)
     }
+
+    @Test func argsNameAPositionalWithoutDashes() throws {
+        let args = AgentArgs(values: ["count": "x"], positional: ["id", "count"])
+        #expect(try #require(throws: AgentError.self) { try args.required("id") }.message == "missing <id>")
+        #expect(try #require(throws: AgentError.self) { try args.int("count", default: 0) }.message.hasPrefix("<count> must be"))
+        #expect(try #require(throws: AgentError.self) { try AgentArgs(values: [:]).required("title") }.message == "missing --title")
+    }
 }
 
 struct HelpTests {

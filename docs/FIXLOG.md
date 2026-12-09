@@ -1,5 +1,16 @@
 # Fix log
 
+## 2026-12-09 A missing positional value was asked for as an option
+
+Symptom: a command whose id is positional (`benchlog repairs show 3f2a`) answered "missing --id" when the id was left
+out, so an agent retried with `--id 3f2a`, which the command line refuses.
+Cause: `AgentArgs` held only the values, so `required`, `int` and `bool` couldn't know a name was positional and
+always wrote `--name`.
+Fix: `AgentArgs.positional` (filled by `AgentRouter.handle` from the command's params) and `AgentArgs.label(_:)`
+name a positional param `<id>`; `validate` names it the same way.
+Rule: an error message names a value the way the user must type it; when the reader can't know how, pass it the
+spelling.
+
 ## 2026-12-09 `--starred 0` was read as "starred" and then refused
 
 Symptom: `shelf items add --title Milk --starred 0` failed with "unexpected \"0\"", and `--starred 1` the same way,
