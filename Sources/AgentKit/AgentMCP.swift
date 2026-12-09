@@ -60,7 +60,9 @@ extension AgentApp {
             return "\(value)"
         }
         do {
-            guard command(named: name) != nil else { throw AgentError.usage("unknown tool \(name)") }
+            guard let command = command(named: name) else { throw AgentError.usage("unknown tool \(name)") }
+            // The same check as the command line's, before prepare and before the app.
+            try validate(arguments, for: command)
             // stdin is the protocol here, so a file comes by its path.
             if let prepare { arguments = try prepare(name, arguments, false) }
             let reply = try send(JSON.data(["command": name, "args": arguments]), true)

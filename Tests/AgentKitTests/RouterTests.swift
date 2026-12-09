@@ -105,6 +105,29 @@ struct MCPTests {
         #expect((reply["result"] as? JSONObject)?["isError"] as? Bool == false)
     }
 
+    @Test func aCallIsCheckedLikeTheCommandLineBeforeItIsSent() throws {
+        let bad: [(String, JSONObject)] = [
+            ("items_add", [:]),                                   // missing title
+            ("items_add", ["title": "Milk", "colour": "red"]),    // no such option
+            ("items_add", ["title": "Milk", "yes": true]),        // yes on a command that isn't destructive
+            ("items_list", ["limit": "lots"]),                    // not a whole number
+            ("items_add", ["title": "Milk", "starred": "maybe"]), // not a boolean
+        ]
+        for (name, arguments) in bad {
+            var sent = false
+            let reply = try message(["jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                                     "params": ["name": name, "arguments": arguments]]) { _, _ in
+                sent = true
+                return JSON.data(["ok": true, "result": [:] as JSONObject])
+            }
+            let result = try #require(reply["result"] as? JSONObject)
+            #expect(result["isError"] as? Bool == true, "\(name) \(arguments)")
+            #expect(!sent, "\(name) \(arguments)")
+            let text = (result["content"] as? [JSONObject])?.first?["text"] as? String ?? ""
+            #expect(text.contains("\"usage\""), "\(text)")
+        }
+    }
+
     @Test func anUnknownToolIsAnError() throws {
         let reply = try message(["jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": ["name": "rm"]])
         #expect((reply["result"] as? JSONObject)?["isError"] as? Bool == true)

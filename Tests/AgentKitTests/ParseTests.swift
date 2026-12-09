@@ -35,6 +35,12 @@ struct ParseTests {
         #expect(throws: AgentError.self) { try app.parse(["--title"], for: command("items add")) }
     }
 
+    @Test func theCommandLineChecksNumbersAndBooleans() throws {
+        #expect(throws: AgentError.self) { try app.parse(["--limit", "lots"], for: command("items list")) }
+        #expect(try app.parse(["--limit", "3"], for: command("items list")) == ["limit": "3"])
+        #expect(throws: AgentError.self) { try app.validate(["title": "Milk", "starred": "maybe"], for: command("items add")) }
+    }
+
     @Test func argsReadNumbersAndBooleans() throws {
         let args = AgentArgs(values: ["limit": "3", "flag": "no", "bad": "x"])
         #expect(try args.int("limit", default: 50) == 3)

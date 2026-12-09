@@ -128,10 +128,44 @@ extension AgentApp {
                 index += 1
             }
         }
-        for param in command.params where param.required && values[param.name] == nil {
-            throw AgentError.usage("missing \(param.positional ? "<\(param.name)>" : "--\(param.name)"). Example: \(command.example)")
+        return try validate(values, for: command)
+    }
+
+    /// The values checked against the command's params, the same way from the command line and from MCP: no unknown
+    /// name, `yes` only for a destructive command, every required one present, whole numbers and booleans readable.
+    /// Throws a `usage` error that says what to fix.
+    @discardableResult
+    public func validate(_ values: [String: String], for command: AgentCommand<Model>) throws -> [String: String] {
+        for name in values.keys.sorted() where !(name == "yes" && command.destructive) {
+            guard command.params.contains(where: { $0.name == name }) else {
+                throw AgentError.usage("\(command.name) has no option --\(name). Run `\(self.command) \(command.name) --help`")
+            }
+        }
+        if let yes = values["yes"], command.destructive, !Self.isBoolean(yes) {
+            throw AgentError.usage("--yes must be true or false, not \"\(yes)\"")
+        }
+        for param in command.params {
+            guard let value = values[param.name] else {
+                if param.required {
+                    throw AgentError.usage("missing \(param.positional ? "<\(param.name)>" : "--\(param.name)"). Example: \(command.example)")
+                }
+                continue
+            }
+            switch param.kind {
+            case .integer where Int(value) == nil:
+                throw AgentError.usage("--\(param.name) must be a whole number, not \"\(value)\"")
+            case .boolean where !Self.isBoolean(value):
+                throw AgentError.usage("--\(param.name) must be true or false, not \"\(value)\"")
+            default:
+                break
+            }
         }
         return values
+    }
+
+    /// What AgentArgs.bool reads.
+    private static func isBoolean(_ value: String) -> Bool {
+        ["", "true", "yes", "1", "false", "no", "0"].contains(value.lowercased())
     }
 
     // MARK: Help

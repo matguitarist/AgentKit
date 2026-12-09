@@ -18,6 +18,8 @@ open, never a network port, and runs inside the app on the main actor, like a bu
   it's closed, and only a test run (`APP_STORE`) may open a second copy.
 - **JSON**: `JSON.encode` and `JSON.isValid` check a value before it is written. A command that returns a `Date`, a
   `URL` or a struct gets an `invalid` error naming the field, never a crash; a bare string or number is fine.
+- `validate(_:for:)` checks values against a command's params (unknown names, `yes`, required, numbers, booleans).
+  The command line and MCP both use it, so an MCP call is refused the same way as the command line.
 - `--json` and `--no-launch` go anywhere on the line, first included: `benchlog --json repairs list`.
 - Exit codes: 0 ok, 1 error, 2 usage, 3 not found, 4 app not running, 5 access off, 6 locked.
 

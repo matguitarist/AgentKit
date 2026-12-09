@@ -1,5 +1,17 @@
 # Fix log
 
+## 2026-12-09 MCP calls reached the app unchecked
+
+Symptom: an MCP client could call a tool with a required argument missing, an argument the tool doesn't have, `yes`
+on a command that isn't destructive, or "lots" for a number, and the app ran the command with it, while the command
+line refused the same call with a usage error.
+Cause: only the command line's `parse` checked values against the command's params; `AgentMCP.call` converted the
+arguments to strings and sent them as they were.
+Fix: `AgentApp.validate(_:for:)` holds the one check (unknown names, `yes`, required, whole numbers, booleans);
+`parse` ends with it and `call` runs it before `prepare` and before the app.
+Rule: every way into the same commands goes through one validation function; a second front door never gets its
+own, lighter check.
+
 ## 2026-12-09 `--json tasks list` opened the app
 
 Symptom: `thimble --json tasks list` or `benchlog --no-launch status` opened the app's window instead of printing the
