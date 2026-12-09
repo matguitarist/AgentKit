@@ -55,11 +55,8 @@ extension AgentApp {
 
     private func call(_ params: JSONObject, send: (Data, Bool) throws -> Data) -> JSONObject {
         let name = (params["name"] as? String ?? "").replacingOccurrences(of: "_", with: " ")
-        var arguments = (params["arguments"] as? JSONObject ?? [:]).mapValues { value -> String in
-            if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return number.boolValue ? "true" : "false" }
-            return "\(value)"
-        }
         do {
+            var arguments = try AgentArgs.strings(from: params["arguments"])
             guard let command = command(named: name) else { throw AgentError.usage("unknown tool \(name)") }
             // The same check as the command line's, before prepare and before the app.
             try validate(arguments, for: command)

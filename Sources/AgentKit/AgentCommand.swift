@@ -83,6 +83,29 @@ public struct AgentArgs: Sendable {
         }
     }
 
+    /// The values of a request or an MCP call as strings: a string as it is, a boolean as true or false, a number as
+    /// written, null left out. A list or an object is a `usage` error naming it, never dropped or sent as text.
+    public static func strings(from arguments: Any?) throws -> [String: String] {
+        guard let arguments, !(arguments is NSNull) else { return [:] }
+        guard let object = arguments as? JSONObject else { throw AgentError.usage("the arguments must be an object of names and values") }
+        var values: [String: String] = [:]
+        for (name, value) in object {
+            switch value {
+            case is NSNull:
+                continue
+            case let string as String:
+                values[name] = string
+            case let number as NSNumber where CFGetTypeID(number) == CFBooleanGetTypeID():
+                values[name] = number.boolValue ? "true" : "false"
+            case let number as NSNumber:
+                values[name] = number.stringValue
+            default:
+                throw AgentError.usage("--\(name) must be a string, a number or true or false, not \(value is [Any] ? "a list" : "an object")")
+            }
+        }
+        return values
+    }
+
     /// How a message names a param: `<id>` for a positional one, `--title` for an option.
     public func label(_ name: String) -> String {
         positional.contains(name) ? "<\(name)>" : "--\(name)"

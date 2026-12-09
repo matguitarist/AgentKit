@@ -66,6 +66,28 @@ struct RouterTests {
         #expect(shelf.actor == "window")
     }
 
+    @Test func numbersAndBooleansInARequestReachTheCommand() throws {
+        let router = AgentRouter(app: Sample.app(), model: { shelf })
+        let answer = try reply(router, ["command": "items add", "args": ["title": "Milk", "starred": true]])
+        #expect(answer["ok"] as? Bool == true, "\(answer)")
+        #expect((answer["result"] as? JSONObject)?["starred"] as? Bool == true)
+        #expect(shelf.items == ["Milk"])
+        let listed = try reply(router, ["command": "items list", "args": ["limit": 0]])
+        #expect(((listed["result"] as? JSONObject)?["items"] as? [Any])?.isEmpty == true, "\(listed)")
+        // null is left out, like a value not given.
+        let nulls = try reply(router, ["command": "items add", "args": ["title": "Eggs", "starred": NSNull()]])
+        #expect((nulls["result"] as? JSONObject)?["starred"] as? Bool == false, "\(nulls)")
+    }
+
+    @Test func aListOrObjectValueIsRefusedByName() throws {
+        let router = AgentRouter(app: Sample.app(), model: { shelf })
+        let answer = try reply(router, ["command": "items add", "args": ["title": ["Milk"]]])
+        #expect(code(answer) == "usage")
+        #expect(((answer["error"] as? JSONObject)?["message"] as? String)?.contains("--title") == true)
+        #expect(code(try reply(router, ["command": "items add", "args": "title=Milk"])) == "usage")
+        #expect(shelf.items.isEmpty)
+    }
+
     @Test func aMissingPositionalIsNamedWithoutDashes() throws {
         let router = AgentRouter(app: Sample.app(), model: { shelf })
         let answer = try reply(router, ["command": "items show", "args": [String: String]()])
@@ -138,6 +160,17 @@ struct MCPTests {
             let text = (result["content"] as? [JSONObject])?.first?["text"] as? String ?? ""
             #expect(text.contains("\"usage\""), "\(text)")
         }
+    }
+
+    @Test func aListArgumentIsRefusedInsteadOfSentAsText() throws {
+        var sent = false
+        let reply = try message(["jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                                 "params": ["name": "items_add", "arguments": ["title": ["Milk", "Eggs"]]]]) { _, _ in
+            sent = true
+            return JSON.data(["ok": true, "result": [:] as JSONObject])
+        }
+        #expect((reply["result"] as? JSONObject)?["isError"] as? Bool == true)
+        #expect(!sent)
     }
 
     @Test func anUnknownToolIsAnError() throws {

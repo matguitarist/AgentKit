@@ -1,5 +1,17 @@
 # Fix log
 
+## 2026-12-09 One number in a request dropped every argument
+
+Symptom: a request on the socket like `{"command":"items add","args":{"title":"Milk","starred":true}}` (a script, or
+any client other than AgentKit's own command line) answered "missing --title": the title was there.
+Cause: `AgentRouter.handle` read the arguments with `as? [String: String] ?? [:]`; one boolean or number made the
+whole cast fail, and the fallback silently gave the command no arguments at all. MCP had its own conversion that
+wrote a list as Swift's description of it.
+Fix: `AgentArgs.strings(from:)` turns strings, booleans, numbers and null into the command line's strings and
+refuses a list or an object with a `usage` error naming it; the router and `AgentMCP.call` both use it.
+Rule: never `as? [K: V] ?? [:]` input from outside: one value of another type empties it all. Convert each value and
+refuse the one that doesn't fit, by name.
+
 ## 2026-12-09 A missing positional value was asked for as an option
 
 Symptom: a command whose id is positional (`benchlog repairs show 3f2a`) answered "missing --id" when the id was left
