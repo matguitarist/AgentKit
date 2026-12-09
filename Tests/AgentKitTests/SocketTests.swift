@@ -31,6 +31,30 @@ struct SocketTests {
         #expect(shelf.items == ["Milk"])
     }
 
+    @Test func aSecondCopyDoesNotTakeTheSocketFromTheFirst() async throws {
+        let path = Sample.socketPath()
+        defer { unlink(path) }
+        let socket = AgentSocket(path: path, appName: "Shelf")
+        #expect(socket.listen { _ in Data(#"{"ok":true,"result":"first"}"#.utf8) })
+        // Another copy of the app: same path, its own listener.
+        let other = AgentSocket(path: path, appName: "Shelf")
+        let second = await Task.detached { other.listen { _ in Data(#"{"ok":true,"result":"second"}"#.utf8) } }.value
+        #expect(!second)
+        let reply = try await Task.detached { try socket.send(Data("{}".utf8), launch: false) }.value
+        #expect(String(decoding: reply, as: UTF8.self).contains("first"))
+    }
+
+    @Test func aStaleSocketFileIsReplaced() async throws {
+        let path = Sample.socketPath()
+        defer { unlink(path) }
+        // Left by a copy that quit without cleaning up: a file nobody listens on.
+        #expect(FileManager.default.createFile(atPath: path, contents: nil))
+        let socket = AgentSocket(path: path, appName: "Shelf")
+        #expect(socket.listen { _ in Data(#"{"ok":true}"#.utf8) })
+        let reply = try await Task.detached { try socket.send(Data("{}".utf8), launch: false) }.value
+        #expect(String(decoding: reply, as: UTF8.self).contains("ok"))
+    }
+
     @Test func nothingListeningAndNoLaunchSaysTheAppIsNotRunning() throws {
         let socket = AgentSocket(path: Sample.socketPath(), appName: "Shelf")
         let error = try #require(throws: AgentError.self) { try socket.send(Data("{}".utf8), launch: false) }

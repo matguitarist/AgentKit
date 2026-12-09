@@ -53,10 +53,16 @@ public struct AgentSocket: Sendable {
 
     // MARK: App side
 
-    /// Starts listening. `handle` runs on the main actor for each request. Returns false when it couldn't.
+    /// Starts listening. `handle` runs on the main actor for each request. Returns false when it couldn't, or when
+    /// something already answers on the path (another copy of the app, or this one): its socket is left alone.
     @discardableResult
     public func listen(handle: @escaping @MainActor (Data) -> Data) -> Bool {
         guard var address = try? Self.address(path) else { return false }
+        // Only a socket nobody answers on is removed: a file left by a copy that quit.
+        guard !Self.answers(&address) else {
+            FileHandle.standardError.write(Data("AGENT another copy already listens on \(path)\n".utf8))
+            return false
+        }
         unlink(path)
         let server = socket(AF_UNIX, SOCK_STREAM, 0)
         guard server >= 0 else { return false }
@@ -84,6 +90,16 @@ public struct AgentSocket: Sendable {
         return true
     }
 
+    /// Something accepts a connection at the address. The probe sends nothing, and the listener ignores it.
+    private static func answers(_ address: inout sockaddr_un) -> Bool {
+        let probe = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard probe >= 0 else { return false }
+        defer { close(probe) }
+        return withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(probe, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        } == 0
+    }
+
     /// The handler crosses to the socket's threads and is only ever called on the main actor.
     private final class HandlerBox: @unchecked Sendable {
         let handle: @MainActor (Data) -> Data
@@ -103,6 +119,11 @@ public struct AgentSocket: Sendable {
         var timeout = timeval(tv_sec: 5, tv_usec: 0)
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         let request = readLine(client)
+        // A probe from another copy checking whether this one listens: nothing to answer.
+        guard !request.isEmpty else {
+            close(client)
+            return
+        }
         let reply = DispatchQueue.main.sync { MainActor.assumeIsolated { box.handle(request) } }
         write(client, reply + Data("\n".utf8))
         close(client)

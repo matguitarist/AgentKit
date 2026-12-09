@@ -1,5 +1,14 @@
 # Fix log
 
+## 2026-12-09 A second copy took the socket from the first
+
+Symptom: opening a second copy of the app (or a test copy on the same path) left the first copy unreachable: every
+command went to the newest copy, and the first never answered again.
+Cause: `AgentSocket.listen` unlinked the socket path before binding, whether or not a live copy was listening on it.
+Fix: `listen` first connects to the path; when something answers it returns false and leaves the socket alone. Only a
+file nobody answers on, left by a copy that quit, is removed. The listener ignores the empty probe.
+Rule: before deleting a Unix socket file to bind it again, connect to it; remove it only when the connect is refused.
+
 ## 2026-12-09 A command returning a Date ended the app
 
 Symptom: a command whose result held a `Date`, `URL`, `UUID` or a struct, or a bare string or number printed with
