@@ -162,6 +162,31 @@ struct MCPTests {
         }
     }
 
+    @Test func aCommandWithAnUnderscoreIsItsOwnTool() throws {
+        var app = Sample.app()
+        app.commands += [
+            AgentCommand(name: "items mark_done", summary: "One word.", example: "shelf items mark_done") { _, _ in "underscore" },
+            AgentCommand(name: "items mark done", summary: "Two words.", example: "shelf items mark done") { _, _ in "space" },
+        ]
+        let names = app.commands.map(app.toolName(for:))
+        #expect(Set(names).count == names.count, "\(names)")
+        for command in app.commands {
+            #expect(app.command(forTool: app.toolName(for: command))?.name == command.name)
+        }
+        #expect(app.toolName(for: try #require(app.command(named: "items add"))) == "items_add")
+        // The call reaches the command its tool stands for.
+        let listed = try #require(app.answer(JSON.string(["jsonrpc": "2.0", "id": 1, "method": "tools/list"])) { _, _ in Data() })
+        for name in ["items_mark__done", "items_mark_done"] { #expect(listed.contains("\"\(name)\"")) }
+        var sent: [String] = []
+        for tool in ["items_mark__done", "items_mark_done"] {
+            _ = app.answer(JSON.string(["jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": ["name": tool]])) { request, _ in
+                sent.append((try JSONSerialization.jsonObject(with: request) as? JSONObject)?["command"] as? String ?? "")
+                return JSON.data(["ok": true, "result": [:] as JSONObject])
+            }
+        }
+        #expect(sent == ["items mark_done", "items mark done"])
+    }
+
     @Test func aListArgumentIsRefusedInsteadOfSentAsText() throws {
         var sent = false
         let reply = try message(["jsonrpc": "2.0", "id": 6, "method": "tools/call",

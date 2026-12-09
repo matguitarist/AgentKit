@@ -1,7 +1,7 @@
 import Foundation
 
 /// A small MCP server over stdin and stdout (JSON-RPC, one message per line). Every command becomes a tool
-/// ("tasks add" -> "tasks_add"), and each call goes to the running app, like the command line. Register it once:
+/// ("tasks add" -> "tasks_add", "tasks mark_done" -> "tasks_mark__done"), and each call goes to the running app, like the command line. Register it once:
 ///   claude mcp add --scope user <command> -- <App>.app/Contents/MacOS/<App> mcp
 extension AgentApp {
     public func serveMCP() {
@@ -44,9 +44,20 @@ extension AgentApp {
         return JSON.string(reply)
     }
 
+    /// The command's MCP tool name: each space an `_`, each `_` doubled, so no two commands share a name and the
+    /// name leads back to its command: "tasks add" is "tasks_add", "tasks mark_done" is "tasks_mark__done".
+    public func toolName(for command: AgentCommand<Model>) -> String {
+        command.name.replacingOccurrences(of: "_", with: "__").replacingOccurrences(of: " ", with: "_")
+    }
+
+    /// The command an MCP tool name stands for.
+    public func command(forTool name: String) -> AgentCommand<Model>? {
+        commands.first { toolName(for: $0) == name }
+    }
+
     private func tool(_ command: AgentCommand<Model>) -> JSONObject {
         var schema = schema(command)
-        schema["name"] = command.name.replacingOccurrences(of: " ", with: "_")
+        schema["name"] = toolName(for: command)
         schema["annotations"] = ["readOnlyHint": command.readOnly, "destructiveHint": command.destructive]
         schema["readOnly"] = nil
         schema["destructive"] = nil
@@ -54,10 +65,11 @@ extension AgentApp {
     }
 
     private func call(_ params: JSONObject, send: (Data, Bool) throws -> Data) -> JSONObject {
-        let name = (params["name"] as? String ?? "").replacingOccurrences(of: "_", with: " ")
+        let tool = params["name"] as? String ?? ""
         do {
             var arguments = try AgentArgs.strings(from: params["arguments"])
-            guard let command = command(named: name) else { throw AgentError.usage("unknown tool \(name)") }
+            guard let command = command(forTool: tool) else { throw AgentError.usage("unknown tool \(tool)") }
+            let name = command.name
             // The same check as the command line's, before prepare and before the app.
             try validate(arguments, for: command)
             // stdin is the protocol here, so a file comes by its path.

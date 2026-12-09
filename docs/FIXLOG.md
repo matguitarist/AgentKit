@@ -1,5 +1,17 @@
 # Fix log
 
+## 2026-12-09 An MCP tool with an underscore in its command never ran
+
+Symptom: a command named with an underscore, like `items mark_done`, showed in `tools/list` as `items_mark_done`, but
+calling it answered "unknown tool items mark done"; with `items mark done` also defined, both shared one tool name
+and every call ran the second.
+Cause: `AgentMCP` made a tool name by turning spaces into `_` and read it back by turning every `_` into a space,
+which is not the inverse when a name holds `_`.
+Fix: `AgentApp.toolName(for:)` doubles each `_` before turning spaces into `_`, and `command(forTool:)` finds the
+command whose tool name matches, so the name is never decoded. Commands without `_` keep their tool names.
+Rule: when a name is encoded for another system, look it up by encoding the candidates, never by decoding the input;
+and check the encoding keeps different names different.
+
 ## 2026-12-09 One number in a request dropped every argument
 
 Symptom: a request on the socket like `{"command":"items add","args":{"title":"Milk","starred":true}}` (a script, or
