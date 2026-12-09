@@ -23,6 +23,10 @@ Shared rules for how every project is laid out and named:
 - Never a network port. The socket is mode 0600 before it listens (chmod between bind and listen, never the
   process umask, which every thread shares) and checks the caller's user id.
 - The gate runs before every command, so an app's access switch and lock can't be forgotten by one command.
+- Values from outside (a socket request, an MCP call) go through `AgentArgs.strings(from:)` and `validate`; never a
+  cast that empties them all when one value has another type.
+- An MCP tool name is `toolName(for:)` and is looked up with `command(forTool:)`, never decoded.
+- How long a caller waits is `AgentCommand.timeout` or `AgentApp.timeout`; running out is a `timeout` error.
 - Only a test run (`APP_STORE`) may open a second copy of the app; a Release build turns test switches off.
 - Add a test for every change. `swift build && swift test` pass with no warnings, then CI on macOS.
 - Release: tag `x.y.z` and push the tag; apps use `from:`.
