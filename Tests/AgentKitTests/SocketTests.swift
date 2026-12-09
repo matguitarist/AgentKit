@@ -117,6 +117,14 @@ struct SocketTests {
         #expect(!AgentSocket(path: long, appName: "Shelf").listen { $0 })
     }
 
+    @Test func sendingOnAPathTooLongSaysSoInsteadOfOpeningTheApp() throws {
+        let long = "/tmp/" + String(repeating: "x", count: 120) + ".sock"
+        let socket = AgentSocket(path: long, appName: "Shelf")
+        let error = try #require(throws: AgentError.self) { try socket.send(Data("{}".utf8), launch: false) }
+        #expect(error.code == "invalid")
+        #expect(error.message.contains("too long"))
+    }
+
     @Test func theStandardPathHonorsTestSwitchesOnlyWhenAllowed() {
         let folder = FileManager.default.temporaryDirectory.appending(path: "ak-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }

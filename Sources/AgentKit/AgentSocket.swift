@@ -267,21 +267,31 @@ public struct AgentSocket: Sendable {
     // MARK: Command-line side
 
     /// Sends one request and returns the reply. Starts the app when it is not running, unless `launch` is false.
+    /// Any other error (a path too long, a socket the system won't make) is thrown as it is, without opening the app.
     public func send(_ request: Data, launch: Bool) throws -> Data {
-        if let reply = try? exchange(request) { return reply }
+        if let reply = try exchangeIfListening(request) { return reply }
         guard launch else { throw AgentError.unavailable("\(appName) is not running. Open it, or leave out --no-launch") }
         try startApp()
         for _ in 0..<50 {
             Thread.sleep(forTimeInterval: 0.2)
-            if let reply = try? exchange(request) { return reply }
+            if let reply = try exchangeIfListening(request) { return reply }
         }
         throw AgentError.unavailable("\(appName) did not answer within 10 seconds on \(path)")
     }
 
-    /// One request and its reply, or a throw when nothing listens.
+    /// The reply, or nil when nothing listens; other errors are thrown.
+    private func exchangeIfListening(_ request: Data) throws -> Data? {
+        do {
+            return try exchange(request)
+        } catch let error as AgentError where error.code == "app_unavailable" {
+            return nil
+        }
+    }
+
+    /// One request and its reply. Throws `app_unavailable` when nothing listens, `invalid` for anything else.
     public func exchange(_ request: Data) throws -> Data {
         let client = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard client >= 0 else { throw AgentError.unavailable("no socket") }
+        guard client >= 0 else { throw AgentError.invalid("could not make a socket: \(String(cString: strerror(errno)))") }
         defer { close(client) }
         var noSignal: Int32 = 1
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
@@ -289,7 +299,14 @@ public struct AgentSocket: Sendable {
         let connected = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(client, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
-        guard connected == 0 else { throw AgentError.unavailable("\(appName) is not running") }
+        guard connected == 0 else {
+            let error = errno
+            // No file, or a file nobody listens on: the app isn't running. Anything else is a real problem.
+            guard error == ENOENT || error == ECONNREFUSED else {
+                throw AgentError.invalid("could not connect to \(path): \(String(cString: strerror(error)))")
+            }
+            throw AgentError.unavailable("\(appName) is not running")
+        }
         Self.write(client, request + Data("\n".utf8))
         var timeout = timeval(tv_sec: 30, tv_usec: 0)
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))

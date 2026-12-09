@@ -1,5 +1,16 @@
 # Fix log
 
+## 2026-12-09 A socket path too long opened the app and waited 10 seconds
+
+Symptom: with a socket path over 103 bytes the command line opened the app, then failed with "did not answer within
+10 seconds" (or "is not running" with --no-launch), never naming the real problem.
+Cause: `AgentSocket.send` called `try? exchange(request)`, so the "socket path is too long" error read as "nothing
+listens", like every other failure.
+Fix: `exchange` throws `app_unavailable` only when connect fails with ENOENT or ECONNREFUSED and `invalid` for anything
+else; `send` opens the app and retries only on `app_unavailable` and throws every other error as it is.
+Rule: never `try?` an operation whose failure decides what to do next; catch the one error that means "try the other
+way" and let the rest through.
+
 ## 2026-12-09 The socket thread spun at full CPU and couldn't be stopped
 
 Symptom: when `accept` kept failing (out of file descriptors), the app's socket thread used a whole core, and an app
