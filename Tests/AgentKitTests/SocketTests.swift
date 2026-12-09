@@ -62,6 +62,55 @@ struct SocketTests {
         #expect(!socket.stopListening())
     }
 
+    @Test func listeningLeavesTheProcessUmaskAlone() async throws {
+        // Another thread of the app saves files while the socket starts: they must keep the app's usual mode.
+        let folder = FileManager.default.temporaryDirectory.appending(path: "ak-umask-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let expected = Int(0o666 & ~Self.currentUmask())
+        let done = Counter()
+        let saver = Task.detached {
+            var modes = Set<Int>()
+            var index = 0
+            while done.value == 0 {
+                let path = folder.appending(path: "\(index)").path
+                let fd = open(path, O_CREAT | O_WRONLY, 0o666)
+                if fd >= 0 {
+                    var status = stat()
+                    fstat(fd, &status)
+                    modes.insert(Int(status.st_mode) & 0o777)
+                    close(fd)
+                }
+                unlink(path)
+                index += 1
+            }
+            return modes
+        }
+        let path = Sample.socketPath()
+        defer { unlink(path) }
+        let socket = AgentSocket(path: path, appName: "Shelf")
+        await Task.detached {
+            for _ in 0..<400 {
+                _ = socket.listen { _ in Data() }
+                _ = socket.stopListening()
+            }
+        }.value
+        done.add()
+        let modes = await saver.value
+        #expect(modes == [expected], "files made while the socket started: \(modes.map { String($0, radix: 8) })")
+        // And the socket itself is still owner-only.
+        #expect(socket.listen { _ in Data() })
+        #expect((try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int) == 0o600)
+        #expect(socket.stopListening())
+    }
+
+    /// Reads the umask by setting it back at once (no other way exists).
+    nonisolated static func currentUmask() -> mode_t {
+        let mask = umask(0o022)
+        umask(mask)
+        return mask
+    }
+
     @Test func aRouterStopsListening() {
         let path = Sample.socketPath()
         defer { unlink(path) }

@@ -20,7 +20,8 @@ Shared rules for how every project is laid out and named:
 
 ## Rules
 
-- Never a network port. The socket is mode 0600 from its creation and checks the caller's user id.
+- Never a network port. The socket is mode 0600 before it listens (chmod between bind and listen, never the
+  process umask, which every thread shares) and checks the caller's user id.
 - The gate runs before every command, so an app's access switch and lock can't be forgotten by one command.
 - Only a test run (`APP_STORE`) may open a second copy of the app; a Release build turns test switches off.
 - Add a test for every change. `swift build && swift test` pass with no warnings, then CI on macOS.

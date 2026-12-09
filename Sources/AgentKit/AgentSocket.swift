@@ -76,15 +76,16 @@ public struct AgentSocket: Sendable {
         let server = socket(AF_UNIX, SOCK_STREAM, 0)
         guard server >= 0 else { return false }
         _ = fcntl(server, F_SETFD, FD_CLOEXEC)
-        // Made with no permission for anyone else from the start, then set to owner read and write.
-        let mask = umask(0o177)
         let bound = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(server, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
-        umask(mask)
+        // Owner read and write before listen: until listen nobody can connect, whatever the mode, so the umask (shared
+        // by every thread of the app) is never touched.
         guard bound == 0, chmod(path, 0o600) == 0, Darwin.listen(server, 16) == 0 else {
-            FileHandle.standardError.write(Data("AGENT could not listen on \(path): \(String(cString: strerror(errno)))\n".utf8))
+            let error = errno
+            FileHandle.standardError.write(Data("AGENT could not listen on \(path): \(String(cString: strerror(error)))\n".utf8))
             close(server)
+            if bound == 0 { unlink(path) }
             return false
         }
         // Not blocking, so an accept after poll never waits on a client that went away.

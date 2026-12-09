@@ -1,5 +1,16 @@
 # Fix log
 
+## 2026-12-09 Files saved while the socket started came out owner-only
+
+Symptom: a file another thread of the app created while `AgentSocket.listen` ran got mode 0600 instead of the usual
+0644 (the new test sees it within a few hundred starts).
+Cause: `listen` set the process umask to 0177 around `bind`; the umask is one value for the whole process, so every
+thread creating a file in that moment got it.
+Fix: `listen` binds with the umask untouched and `chmod`s the socket to 0600 before `listen(2)`: until then a connect
+is refused whatever the mode, and the peer's user id is still checked on every connection.
+Rule: never change process-wide state (umask, the current directory, environment variables) to affect one call in a
+multithreaded app; set the property on the object itself.
+
 ## 2026-12-09 An MCP tool with an underscore in its command never ran
 
 Symptom: a command named with an underscore, like `items mark_done`, showed in `tools/list` as `items_mark_done`, but
