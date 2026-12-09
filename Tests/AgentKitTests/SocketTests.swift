@@ -44,6 +44,55 @@ struct SocketTests {
         #expect(String(decoding: reply, as: UTF8.self).contains("first"))
     }
 
+    @Test func stopListeningEndsTheThreadAndRemovesTheSocket() async throws {
+        let path = Sample.socketPath()
+        defer { unlink(path) }
+        let socket = AgentSocket(path: path, appName: "Shelf")
+        #expect(socket.listen { _ in Data(#"{"ok":true}"#.utf8) })
+        // A second listen in the same app starts nothing.
+        #expect(!socket.listen { _ in Data() })
+        #expect(AgentSocket.listenerThreads(path) == 1)
+        #expect(socket.stopListening())
+        #expect(AgentSocket.listenerThreads(path) == 0)
+        #expect(!FileManager.default.fileExists(atPath: path))
+        #expect(throws: AgentError.self) { try socket.send(Data("{}".utf8), launch: false) }
+        // And it can listen again.
+        #expect(socket.listen { _ in Data(#"{"ok":true}"#.utf8) })
+        #expect(socket.stopListening())
+        #expect(!socket.stopListening())
+    }
+
+    @Test func aRouterStopsListening() {
+        let path = Sample.socketPath()
+        defer { unlink(path) }
+        let shelf = Shelf()
+        let router = AgentRouter(app: Sample.app(path: path), model: { shelf })
+        #expect(router.listen())
+        #expect(router.stopListening())
+        #expect(!FileManager.default.fileExists(atPath: path))
+    }
+
+    @Test func aFailingAcceptBacksOffInsteadOfSpinning() async throws {
+        let path = Sample.socketPath()
+        defer { unlink(path) }
+        let socket = AgentSocket(path: path, appName: "Shelf")
+        let calls = Counter()
+        // Out of file descriptors on every accept, with a client waiting so the socket stays readable.
+        let started = socket.listen(handle: { _ in Data() }, accept: { _ in calls.add(); return (-1, EMFILE) })
+        #expect(started)
+        let client = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        defer { close(client) }
+        var address = try AgentSocket.address(path)
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(client, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        #expect(connected == 0)
+        try await Task.sleep(for: .seconds(1))
+        #expect(calls.value > 0 && calls.value < 20)
+        #expect(socket.stopListening())
+        #expect(AgentSocket.listenerThreads(path) == 0)
+    }
+
     @Test func aStaleSocketFileIsReplaced() async throws {
         let path = Sample.socketPath()
         defer { unlink(path) }

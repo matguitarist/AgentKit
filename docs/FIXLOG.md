@@ -1,5 +1,18 @@
 # Fix log
 
+## 2026-12-09 The socket thread spun at full CPU and couldn't be stopped
+
+Symptom: when `accept` kept failing (out of file descriptors), the app's socket thread used a whole core, and an app
+had no way to stop listening; nothing kept a second `listen()` from starting another thread.
+Cause: the accept loop was `while true { guard accept(...) >= 0 else { continue } }` on a detached thread with no
+handle kept, so a persistent error looped at once and forever.
+Fix: `AgentSocket.Listener` waits in `poll` on the socket and a wake pipe, retries EINTR and ECONNABORTED at once,
+backs off from 50 ms up to 2 s on EMFILE, ENFILE, ENOBUFS and ENOMEM, and ends on any other error.
+`AgentSocket.stopListening()` and `AgentRouter.stopListening()` end the thread and remove the socket file if it is
+still this listener's. A second `listen()` on a path this app listens on returns false and starts nothing.
+Rule: every loop around a failing system call needs a back-off for errors that persist and an exit for those that
+won't pass; every thread an API starts needs a way to stop it.
+
 ## 2026-12-09 A second copy took the socket from the first
 
 Symptom: opening a second copy of the app (or a test copy on the same path) left the first copy unreachable: every

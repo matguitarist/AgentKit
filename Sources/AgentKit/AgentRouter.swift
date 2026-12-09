@@ -34,6 +34,12 @@ public final class AgentRouter<Model> {
         app.socket.listen { [self] request in handle(request) }
     }
 
+    /// Stops listening: the socket's thread ends and its file is removed. Returns false when it wasn't listening.
+    @discardableResult
+    public func stopListening() -> Bool {
+        app.socket.stopListening()
+    }
+
     /// A request is {"command": "tasks add", "args": {"title": "Milk"}}; the reply {"ok": true, "result": …} or
     /// {"ok": false, "error": {"code", "message"}}.
     public func handle(_ request: Data) -> Data {

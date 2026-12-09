@@ -10,6 +10,13 @@ final class Shelf {
     var actors: [String] = []
 }
 
+final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func add() { lock.withLock { count += 1 } }
+}
+
 enum Sample {
     static let commands: [AgentCommand<Shelf>] = [
         AgentCommand(name: "status", summary: "Show counts.", example: "shelf status --json", readOnly: true) { _, shelf in

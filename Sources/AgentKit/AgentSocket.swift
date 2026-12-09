@@ -57,10 +57,19 @@ public struct AgentSocket: Sendable {
     /// something already answers on the path (another copy of the app, or this one): its socket is left alone.
     @discardableResult
     public func listen(handle: @escaping @MainActor (Data) -> Data) -> Bool {
+        listen(handle: handle, accept: { server in
+            let client = Darwin.accept(server, nil, nil)
+            return (client, client < 0 ? errno : 0)
+        })
+    }
+
+    /// `listen` with the accept call given, for tests: it returns the client, or -1 and errno.
+    func listen(handle: @escaping @MainActor (Data) -> Data,
+                accept: @escaping @Sendable (Int32) -> (client: Int32, error: Int32)) -> Bool {
         guard var address = try? Self.address(path) else { return false }
         // Only a socket nobody answers on is removed: a file left by a copy that quit.
         guard !Self.answers(&address) else {
-            FileHandle.standardError.write(Data("AGENT another copy already listens on \(path)\n".utf8))
+            FileHandle.standardError.write(Data("AGENT something already listens on \(path): this app or another copy\n".utf8))
             return false
         }
         unlink(path)
@@ -78,16 +87,142 @@ public struct AgentSocket: Sendable {
             close(server)
             return false
         }
-        let box = HandlerBox(handle)
-        Thread.detachNewThread {
-            while true {
-                let client = accept(server, nil, nil)
-                guard client >= 0 else { continue }
-                _ = fcntl(client, F_SETFD, FD_CLOEXEC)
-                Thread.detachNewThread { Self.serve(client, box: box) }
-            }
+        // Not blocking, so an accept after poll never waits on a client that went away.
+        _ = fcntl(server, F_SETFL, fcntl(server, F_GETFL) | O_NONBLOCK)
+        var wake: [Int32] = [0, 0]
+        guard pipe(&wake) == 0 else {
+            close(server)
+            unlink(path)
+            return false
         }
+        var status = stat()
+        let inode = stat(path, &status) == 0 ? status.st_ino : 0
+        let listener = Listener(path: path, server: server, wake: (wake[0], wake[1]), inode: inode, accept: accept)
+        Listener.registry.set(listener, for: path)
+        let box = HandlerBox(handle)
+        Thread.detachNewThread { listener.run(box: box) }
         return true
+    }
+
+    /// Stops this app's listener on the path: its thread ends and the socket file is removed, unless another copy
+    /// has put its own there since. Returns false when this app wasn't listening on the path.
+    @discardableResult
+    public func stopListening() -> Bool {
+        guard let listener = Listener.registry.remove(path) else { return false }
+        listener.stop()
+        return true
+    }
+
+    /// How many accept threads this app runs on the path: 0 or 1. For tests.
+    static func listenerThreads(_ path: String) -> Int {
+        Listener.registry.get(path)?.isRunning == true ? 1 : 0
+    }
+
+    /// One listening socket and its accept thread.
+    final class Listener: @unchecked Sendable {
+        static let registry = Registry()
+
+        final class Registry: @unchecked Sendable {
+            private let lock = NSLock()
+            private var listeners: [String: Listener] = [:]
+            func set(_ listener: Listener, for path: String) { lock.withLock { listeners[path] = listener } }
+            func get(_ path: String) -> Listener? { lock.withLock { listeners[path] } }
+            func remove(_ path: String) -> Listener? { lock.withLock { listeners.removeValue(forKey: path) } }
+        }
+
+        let path: String
+        private let server: Int32
+        private let wake: (read: Int32, write: Int32)
+        private let inode: ino_t
+        private let accept: @Sendable (Int32) -> (client: Int32, error: Int32)
+        private let lock = NSLock()
+        private var stopping = false
+        private var running = true
+        private let finished = DispatchSemaphore(value: 0)
+
+        init(path: String, server: Int32, wake: (Int32, Int32), inode: ino_t,
+             accept: @escaping @Sendable (Int32) -> (client: Int32, error: Int32)) {
+            self.path = path
+            self.server = server
+            self.wake = wake
+            self.inode = inode
+            self.accept = accept
+        }
+
+        var isRunning: Bool { lock.withLock { running } }
+        private var isStopping: Bool { lock.withLock { stopping } }
+
+        /// The accept loop. Waits in poll for a client or a stop, backs off while accept keeps failing for lack of
+        /// resources (out of file descriptors), and ends on an error that won't pass.
+        func run(box: HandlerBox) {
+            var delay: TimeInterval = 0
+            while !isStopping {
+                if delay > 0 {
+                    // Wait out the back-off, still woken by stop.
+                    var fds = [pollfd(fd: wake.read, events: Int16(POLLIN), revents: 0)]
+                    _ = poll(&fds, 1, Int32(delay * 1000))
+                    if isStopping { break }
+                }
+                var fds = [pollfd(fd: server, events: Int16(POLLIN), revents: 0),
+                           pollfd(fd: wake.read, events: Int16(POLLIN), revents: 0)]
+                let ready = poll(&fds, 2, -1)
+                if isStopping { break }
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    Self.log("AGENT stopped listening on \(path): poll: \(String(cString: strerror(errno)))")
+                    break
+                }
+                if fds[0].revents & Int16(POLLNVAL | POLLERR) != 0 {
+                    Self.log("AGENT stopped listening on \(path): the socket closed")
+                    break
+                }
+                let (client, error) = accept(server)
+                if client >= 0 {
+                    delay = 0
+                    _ = fcntl(client, F_SETFD, FD_CLOEXEC)
+                    _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) & ~O_NONBLOCK)
+                    Thread.detachNewThread { AgentSocket.serve(client, box: box) }
+                    continue
+                }
+                switch error {
+                case EINTR, ECONNABORTED, EAGAIN:
+                    continue
+                case EMFILE, ENFILE, ENOBUFS, ENOMEM:
+                    if delay == 0 { Self.log("AGENT accept on \(path) failed: \(String(cString: strerror(error))). Retrying") }
+                    delay = min(max(delay * 2, 0.05), 2)
+                default:
+                    Self.log("AGENT stopped listening on \(path): accept: \(String(cString: strerror(error)))")
+                    lock.withLock { stopping = true }
+                }
+            }
+            close(server)
+            close(wake.read)
+            lock.withLock {
+                running = false
+                close(wake.write)
+            }
+            finished.signal()
+        }
+
+        /// Wakes the loop, waits for its thread to end, and removes the socket file if it is still this one.
+        func stop() {
+            let wasRunning = lock.withLock {
+                guard running else { return false }
+                if !stopping {
+                    stopping = true
+                    var byte: UInt8 = 1
+                    _ = Darwin.write(wake.write, &byte, 1)
+                }
+                return true
+            }
+            if wasRunning { _ = finished.wait(timeout: .now() + 5) }
+            var status = stat()
+            if stat(path, &status) == 0, status.st_ino == inode { unlink(path) }
+        }
+
+        private static func log(_ line: String) {
+            FileHandle.standardError.write(Data((line + "\n").utf8))
+        }
     }
 
     /// Something accepts a connection at the address. The probe sends nothing, and the listener ignores it.
@@ -101,12 +236,12 @@ public struct AgentSocket: Sendable {
     }
 
     /// The handler crosses to the socket's threads and is only ever called on the main actor.
-    private final class HandlerBox: @unchecked Sendable {
+    final class HandlerBox: @unchecked Sendable {
         let handle: @MainActor (Data) -> Data
         init(_ handle: @escaping @MainActor (Data) -> Data) { self.handle = handle }
     }
 
-    private static func serve(_ client: Int32, box: HandlerBox) {
+    static func serve(_ client: Int32, box: HandlerBox) {
         var noSignal: Int32 = 1
         setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
         // Only this user's processes may talk to the app, whatever the socket's mode.
