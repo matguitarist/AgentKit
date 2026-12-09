@@ -31,6 +31,12 @@ struct ParseTests {
         #expect(throws: AgentError.self) { try app.parse(["--title", "Milk", "--yes"], for: command("items add")) }
     }
 
+    @Test func zeroAndOneAfterABooleanAreItsValue() throws {
+        #expect(try app.parse(["--title", "Milk", "--starred", "0"], for: command("items add")) == ["title": "Milk", "starred": "0"])
+        #expect(try app.parse(["--starred", "1", "--title", "Milk"], for: command("items add")) == ["title": "Milk", "starred": "1"])
+        #expect(try app.parse(["--starred", "No", "--title", "Milk"], for: command("items add")) == ["title": "Milk", "starred": "No"])
+    }
+
     @Test func aValueOptionAtTheEndNeedsItsValue() throws {
         #expect(throws: AgentError.self) { try app.parse(["--title"], for: command("items add")) }
     }

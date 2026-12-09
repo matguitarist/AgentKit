@@ -112,7 +112,8 @@ extension AgentApp {
                     throw AgentError.usage("\(command.name) has no option --\(name). Run `\(self.command) \(command.name) --help`")
                 }
                 let next = index + 1 < words.count ? words[index + 1] : nil
-                if param.kind == .boolean, next.map({ $0.hasPrefix("--") || !["true", "false", "yes", "no"].contains($0.lowercased()) }) ?? true {
+                                // A boolean takes the next word only when it reads as one, 1 and 0 included: `--starred 0`.
+                if param.kind == .boolean, next.map({ $0.isEmpty || !Self.isBoolean($0) }) ?? true {
                     values[name] = "true"
                     index += 1
                 } else {

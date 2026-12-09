@@ -1,5 +1,14 @@
 # Fix log
 
+## 2026-12-09 `--starred 0` was read as "starred" and then refused
+
+Symptom: `shelf items add --title Milk --starred 0` failed with "unexpected \"0\"", and `--starred 1` the same way,
+though `AgentArgs.bool` reads 1 and 0.
+Cause: `parse` took the word after a boolean option as its value only when it was true, false, yes or no; any other
+word left the option true and became a positional value.
+Fix: `parse` takes the next word when `isBoolean` (the same set `AgentArgs.bool` and `validate` read) accepts it.
+Rule: the parser and the reader of a value use one list of what the value may be; never write the list twice.
+
 ## 2026-12-09 MCP calls reached the app unchecked
 
 Symptom: an MCP client could call a tool with a required argument missing, an argument the tool doesn't have, `yes`
