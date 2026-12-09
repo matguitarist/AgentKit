@@ -168,6 +168,23 @@ struct CLITests {
         #expect(app.help([], json: false).contains("hook"))
     }
 
+    @Test func eachCommandWaitsAsLongAsItSays() {
+        var app = Sample.app()
+        app.commands.append(AgentCommand(name: "items export", summary: "Slow.", example: "shelf items export",
+                                         timeout: 600) { _, _ in [:] as JSONObject })
+        var waits: [TimeInterval] = []
+        let send: (Data, Bool, TimeInterval) throws -> Data = { _, _, timeout in
+            waits.append(timeout)
+            return JSON.data(["ok": true, "result": [:] as JSONObject])
+        }
+        _ = app.run(["items", "export"], out: { _ in }, err: { _ in }, send: send)
+        _ = app.run(["status"], out: { _ in }, err: { _ in }, send: send)
+        app.timeout = 90
+        _ = app.run(["status"], out: { _ in }, err: { _ in }, send: send)
+        _ = app.answer(JSON.string(["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": "items_export"]]), send: send)
+        #expect(waits == [600, 30, 90, 600])
+    }
+
     @Test func prepareChangesTheValuesBeforeTheyAreSent() throws {
         var app = Sample.app()
         app.prepare = { _, values, stdin in values.merging(["title": stdin ? "from stdin" : "by path"]) { _, new in new } }

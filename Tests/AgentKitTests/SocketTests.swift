@@ -111,6 +111,24 @@ struct SocketTests {
         return mask
     }
 
+    @Test func aSlowAnswerEndsWithATimeoutError() async throws {
+        let path = Sample.socketPath()
+        defer { unlink(path) }
+        let socket = AgentSocket(path: path, appName: "Shelf")
+        #expect(socket.listen { _ in Thread.sleep(forTimeInterval: 1); return Data(#"{"ok":true}"#.utf8) })
+        defer { socket.stopListening() }
+        let started = Date()
+        let error = await Task.detached { () -> AgentError? in
+            do { _ = try socket.send(Data("{}".utf8), launch: false, timeout: 0.3); return nil } catch { return error as? AgentError }
+        }.value
+        #expect(error?.code == "timeout", "\(String(describing: error))")
+        #expect(error?.message.contains("Shelf did not answer within 0.3 seconds") == true, "\(String(describing: error))")
+        #expect(Date().timeIntervalSince(started) < 1.5)
+        // Waiting long enough gets the answer.
+        let reply = try await Task.detached { try socket.send(Data("{}".utf8), launch: false, timeout: 5) }.value
+        #expect(String(decoding: reply, as: UTF8.self).contains("ok"))
+    }
+
     @Test func aRouterStopsListening() {
         let path = Sample.socketPath()
         defer { unlink(path) }

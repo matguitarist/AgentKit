@@ -7,11 +7,11 @@ extension AgentApp {
     public func serveMCP() {
         serveMCP(read: { readLine(strippingNewline: true) },
                  write: { print($0); fflush(stdout) },
-                 send: { try socket.send($0, launch: $1) })
+                 send: { try socket.send($0, launch: $1, timeout: $2) })
     }
 
     /// The server with its input, output, and the way to the app given, for tests.
-    func serveMCP(read: () -> String?, write: (String) -> Void, send: (Data, Bool) throws -> Data) {
+    func serveMCP(read: () -> String?, write: (String) -> Void, send: Send) {
         while let line = read() {
             if let reply = answer(line, send: send) { write(reply) }
         }
@@ -19,6 +19,11 @@ extension AgentApp {
 
     /// The answer to one message, or nil for a notification (no id) or a line that isn't JSON.
     func answer(_ line: String, send: (Data, Bool) throws -> Data) -> String? {
+        answer(line, send: { request, launch, _ in try send(request, launch) })
+    }
+
+    /// The answer to one message, with the way to the app given.
+    func answer(_ line: String, send: Send) -> String? {
         guard let message = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? JSONObject,
               let id = message["id"] else { return nil }
         let method = message["method"] as? String ?? ""
@@ -64,7 +69,7 @@ extension AgentApp {
         return schema
     }
 
-    private func call(_ params: JSONObject, send: (Data, Bool) throws -> Data) -> JSONObject {
+    private func call(_ params: JSONObject, send: Send) -> JSONObject {
         let tool = params["name"] as? String ?? ""
         do {
             var arguments = try AgentArgs.strings(from: params["arguments"])
@@ -74,7 +79,7 @@ extension AgentApp {
             try validate(arguments, for: command)
             // stdin is the protocol here, so a file comes by its path.
             if let prepare { arguments = try prepare(name, arguments, false) }
-            let reply = try send(JSON.data(["command": name, "args": arguments]), true)
+            let reply = try send(JSON.data(["command": name, "args": arguments]), true, timeout(for: command))
             let object = (try? JSONSerialization.jsonObject(with: reply) as? JSONObject) ?? [:]
             let ok = object["ok"] as? Bool == true
             return ["content": [["type": "text", "text": JSON.string(ok ? object["result"] ?? [:] : object["error"] ?? [:])]],

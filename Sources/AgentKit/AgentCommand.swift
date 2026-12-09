@@ -31,17 +31,22 @@ public struct AgentCommand<Model>: Sendable {
     public var readOnly: Bool
     /// Removes data or cannot be undone. Without --yes it only reports what it would do.
     public var destructive: Bool
+    /// How long the command line and MCP wait for the app's answer, in seconds. nil: the app's `timeout` (30 s by
+    /// default). 0 waits as long as it takes. Give a longer one to an export, an import or a sync.
+    public var timeout: TimeInterval?
     /// Runs inside the app, on the main actor, with its model, like a button in the window.
     public var run: @MainActor @Sendable (AgentArgs, Model) throws -> Any
 
     public init(name: String, summary: String, params: [Param] = [], example: String, readOnly: Bool = false,
-                destructive: Bool = false, run: @escaping @MainActor @Sendable (AgentArgs, Model) throws -> Any) {
+                destructive: Bool = false, timeout: TimeInterval? = nil,
+                run: @escaping @MainActor @Sendable (AgentArgs, Model) throws -> Any) {
         self.name = name
         self.summary = summary
         self.params = params
         self.example = example
         self.readOnly = readOnly
         self.destructive = destructive
+        self.timeout = timeout
         self.run = run
     }
 
@@ -136,6 +141,8 @@ public struct AgentError: Error, Sendable {
     public static func turnedOff(_ message: String) -> AgentError { AgentError(code: "turned_off", message: message, exit: 5) }
     /// The app is locked. Only the owner can unlock it, in its window.
     public static func locked(_ message: String) -> AgentError { AgentError(code: "locked", message: message, exit: 6) }
+    /// The app took longer than the command's timeout to answer. It may still finish the command.
+    public static func timedOut(_ message: String) -> AgentError { AgentError(code: "timeout", message: message, exit: 1) }
 
     /// The exit code for an error code that came back from the app.
     public static func exitCode(for code: String) -> Int32 {

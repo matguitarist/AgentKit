@@ -1,5 +1,16 @@
 # Fix log
 
+## 2026-12-09 A slow command ended in "the app sent no answer"
+
+Symptom: a command that ran longer than 30 seconds in the app (an export, a sync) failed on the command line and in
+MCP with "the app sent no answer", though the app was still working on it, and nothing could make it wait longer.
+Cause: `AgentSocket.exchange` set a fixed 30-second `SO_RCVTIMEO`, and `readLine` treated the timed-out read like
+the end of the stream, so the empty reply read as no answer.
+Fix: `AgentCommand.timeout` and `AgentApp.timeout` (30 s by default, 0 for no limit) reach `send` and `exchange`;
+`readReply` reports a timed-out read, which throws a `timeout` error naming the wait and warning that the app may
+still finish.
+Rule: a timeout is a value the caller can set, and running out of it is its own error, never the same as "no answer".
+
 ## 2026-12-09 Files saved while the socket started came out owner-only
 
 Symptom: a file another thread of the app created while `AgentSocket.listen` ran got mode 0600 instead of the usual

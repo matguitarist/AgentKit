@@ -38,11 +38,15 @@ public struct AgentApp<Model>: Sendable {
     /// The lists a plain output shows one item per line. nil: the first list in the result. A result with none of
     /// them prints as one record, with each nested list under its name.
     public var listKeys: [String]?
+    /// How long the command line and MCP wait for an answer, in seconds, for a command that sets no `timeout` of its
+    /// own. 0 waits as long as it takes.
+    public var timeout: TimeInterval
 
     public init(name: String, command: String, tagline: String? = nil, mcpInstructions: String? = nil,
                 commands: [AgentCommand<Model>], socket: AgentSocket, verbs: [Verb] = [],
                 prepare: (@Sendable (String, [String: String], Bool) throws -> [String: String])? = nil,
-                leadingKeys: [String] = ["id", "title", "name"], listKeys: [String]? = nil) {
+                leadingKeys: [String] = ["id", "title", "name"], listKeys: [String]? = nil,
+                timeout: TimeInterval = AgentSocket.defaultTimeout) {
         self.name = name
         self.command = command
         self.tagline = tagline ?? "drive \(name) from the shell."
@@ -54,7 +58,16 @@ public struct AgentApp<Model>: Sendable {
         self.prepare = prepare
         self.leadingKeys = leadingKeys
         self.listKeys = listKeys
+        self.timeout = timeout
     }
+
+    /// How long to wait for this command's answer: its own timeout, else the app's.
+    public func timeout(for command: AgentCommand<Model>) -> TimeInterval {
+        command.timeout ?? timeout
+    }
+
+    /// The way to the app: a request, whether to open the app, and how long to wait.
+    typealias Send = (_ request: Data, _ launch: Bool, _ timeout: TimeInterval) throws -> Data
 
     /// The command a name stands for.
     public func command(named name: String) -> AgentCommand<Model>? {

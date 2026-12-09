@@ -19,12 +19,17 @@ extension AgentApp {
     ///     }
     public func runIfRequested(arguments: [String] = Array(CommandLine.arguments.dropFirst())) -> Int32? {
         run(arguments, out: { print($0) }, err: { FileHandle.standardError.write(Data(($0 + "\n").utf8)) },
-            send: { try socket.send($0, launch: $1) })
+            send: { try socket.send($0, launch: $1, timeout: $2) })
+    }
+
+    /// The command line with a way to the app that ignores the timeout, for tests.
+    func run(_ arguments: [String], out: (String) -> Void, err: (String) -> Void,
+             send: (Data, Bool) throws -> Data) -> Int32? {
+        run(arguments, out: out, err: err, send: { request, launch, _ in try send(request, launch) })
     }
 
     /// The command line with its output and the way to the app given, for tests.
-    func run(_ arguments: [String], out: (String) -> Void, err: (String) -> Void,
-             send: (Data, Bool) throws -> Data) -> Int32? {
+    func run(_ arguments: [String], out: (String) -> Void, err: (String) -> Void, send: Send) -> Int32? {
         guard !arguments.isEmpty else { return nil }
         // Our own flags go anywhere, first included: `--json tasks list`.
         let json = arguments.contains("--json")
@@ -67,7 +72,7 @@ extension AgentApp {
     }
 
     /// Sends one command to the app and returns its result, or throws its error.
-    func perform(_ words: [String], launch: Bool = true, send: (Data, Bool) throws -> Data) throws -> Any {
+    func perform(_ words: [String], launch: Bool = true, send: Send) throws -> Any {
         // The longest command name that matches the first words: "tasks add" over "tasks".
         guard let command = commands
             .filter({ words.starts(with: $0.words) })
@@ -80,7 +85,7 @@ extension AgentApp {
         rest.removeAll { $0 == "--no-launch" }
         var values = try parse(rest, for: command)
         if let prepare { values = try prepare(command.name, values, true) }
-        return try result(of: send(JSON.data(["command": command.name, "args": values]), launch))
+        return try result(of: send(JSON.data(["command": command.name, "args": values]), launch, timeout(for: command)))
     }
 
     /// The result in an answer from the app, or its error thrown.

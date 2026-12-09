@@ -3,6 +3,9 @@ import Foundation
 /// A Unix domain socket that only this Mac user can open, never a network port. The app listens; the command line
 /// connects, sends one JSON line, and reads one JSON line back.
 public struct AgentSocket: Sendable {
+    /// How long the command line waits for an answer when neither the command nor the app says otherwise: 30 s.
+    public static let defaultTimeout: TimeInterval = 30
+
     /// Where the socket lives. A path holds at most 103 bytes.
     public var path: String
     /// The app's name in messages.
@@ -269,28 +272,31 @@ public struct AgentSocket: Sendable {
 
     /// Sends one request and returns the reply. Starts the app when it is not running, unless `launch` is false.
     /// Any other error (a path too long, a socket the system won't make) is thrown as it is, without opening the app.
-    public func send(_ request: Data, launch: Bool) throws -> Data {
-        if let reply = try exchangeIfListening(request) { return reply }
+    /// `timeout` is how long to wait for the answer once the app has the request (0: as long as it takes); a
+    /// slower answer throws a `timeout` error.
+    public func send(_ request: Data, launch: Bool, timeout: TimeInterval = AgentSocket.defaultTimeout) throws -> Data {
+        if let reply = try exchangeIfListening(request, timeout: timeout) { return reply }
         guard launch else { throw AgentError.unavailable("\(appName) is not running. Open it, or leave out --no-launch") }
         try startApp()
         for _ in 0..<50 {
             Thread.sleep(forTimeInterval: 0.2)
-            if let reply = try exchangeIfListening(request) { return reply }
+            if let reply = try exchangeIfListening(request, timeout: timeout) { return reply }
         }
         throw AgentError.unavailable("\(appName) did not answer within 10 seconds on \(path)")
     }
 
     /// The reply, or nil when nothing listens; other errors are thrown.
-    private func exchangeIfListening(_ request: Data) throws -> Data? {
+    private func exchangeIfListening(_ request: Data, timeout: TimeInterval) throws -> Data? {
         do {
-            return try exchange(request)
+            return try exchange(request, timeout: timeout)
         } catch let error as AgentError where error.code == "app_unavailable" {
             return nil
         }
     }
 
-    /// One request and its reply. Throws `app_unavailable` when nothing listens, `invalid` for anything else.
-    public func exchange(_ request: Data) throws -> Data {
+    /// One request and its reply. Throws `app_unavailable` when nothing listens, `timeout` when the answer takes
+    /// longer than `timeout` seconds (0: no limit), `invalid` for anything else.
+    public func exchange(_ request: Data, timeout: TimeInterval = AgentSocket.defaultTimeout) throws -> Data {
         let client = socket(AF_UNIX, SOCK_STREAM, 0)
         guard client >= 0 else { throw AgentError.invalid("could not make a socket: \(String(cString: strerror(errno)))") }
         defer { close(client) }
@@ -309,9 +315,16 @@ public struct AgentSocket: Sendable {
             throw AgentError.unavailable("\(appName) is not running")
         }
         Self.write(client, request + Data("\n".utf8))
-        var timeout = timeval(tv_sec: 30, tv_usec: 0)
-        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        return Self.readLine(client)
+        if timeout > 0, timeout.isFinite {
+            var limit = timeval(tv_sec: Int(timeout), tv_usec: Int32((timeout - timeout.rounded(.down)) * 1_000_000))
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
+        }
+        let (reply, timedOut) = Self.readReply(client)
+        if timedOut {
+            throw AgentError.timedOut("\(appName) did not answer within \(timeout == timeout.rounded() ? String(Int(timeout)) : String(timeout)) seconds. It may still finish the command: "
+                + "check before running it again")
+        }
+        return reply
     }
 
     /// How the app is opened when the command line finds it closed: in the background, and only a test run may
@@ -348,15 +361,23 @@ public struct AgentSocket: Sendable {
 
     /// Reads up to a newline at the end of a read, the end of the stream, or 16 MB.
     static func readLine(_ socket: Int32) -> Data {
+        readReply(socket).data
+    }
+
+    /// `readLine`, and whether it stopped because the receive timeout passed before the newline.
+    static func readReply(_ socket: Int32) -> (data: Data, timedOut: Bool) {
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 65_536)
         while data.count < 16 << 20 {
             let count = read(socket, &buffer, buffer.count)
+            if count < 0, errno == EINTR { continue }
+            // SO_RCVTIMEO passed with no newline yet.
+            if count < 0, errno == EAGAIN || errno == EWOULDBLOCK { return (data, true) }
             if count <= 0 { break }
             data.append(buffer, count: count)
             if buffer[count - 1] == UInt8(ascii: "\n") { break }
         }
-        return data
+        return (data, false)
     }
 
     static func write(_ socket: Int32, _ data: Data) {
