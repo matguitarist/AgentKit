@@ -4,7 +4,7 @@ import Foundation
 /// and exits; without one, it opens the app.
 ///   <command> help                         every command, with examples
 ///   <command> tasks add --title "Milk"     run one command
-///   <command> tasks list --json            one JSON object on stdout
+///   <command> tasks list --json            one JSON object on stdout (--json and --no-launch go anywhere)
 ///   <command> mcp                          an MCP server on stdin and stdout
 /// Exit codes: 0 ok, 1 error, 2 usage, 3 not found, 4 app not running, 5 access off, 6 locked.
 extension AgentApp {
@@ -25,11 +25,14 @@ extension AgentApp {
     /// The command line with its output and the way to the app given, for tests.
     func run(_ arguments: [String], out: (String) -> Void, err: (String) -> Void,
              send: (Data, Bool) throws -> Data) -> Int32? {
-        var words = arguments
+        guard !arguments.isEmpty else { return nil }
+        // Our own flags go anywhere, first included: `--json tasks list`.
+        let json = arguments.contains("--json")
+        let launch = !arguments.contains("--no-launch")
+        var words = arguments.filter { $0 != "--json" && $0 != "--no-launch" }
+        if words.isEmpty { words = ["help"] }
         // macOS and Xcode pass flags like -NSDocumentRevisionsDebugMode. Not ours.
         guard let first = words.first, !first.hasPrefix("-") || ["--help", "-h", "--version"].contains(first) else { return nil }
-        let json = words.contains("--json")
-        words.removeAll { $0 == "--json" }
         do {
             switch first {
             case "help", "--help", "-h":
@@ -43,7 +46,7 @@ extension AgentApp {
                 return 0
             default:
                 if let verb = verbs.first(where: { $0.name == first }) { return verb.run(Array(words.dropFirst())) }
-                let result = try perform(words, send: send)
+                let result = try perform(words, launch: launch, send: send)
                 out(json ? JSON.string(result) : plain(result))
                 return 0
             }
@@ -64,7 +67,7 @@ extension AgentApp {
     }
 
     /// Sends one command to the app and returns its result, or throws its error.
-    func perform(_ words: [String], send: (Data, Bool) throws -> Data) throws -> Any {
+    func perform(_ words: [String], launch: Bool = true, send: (Data, Bool) throws -> Data) throws -> Any {
         // The longest command name that matches the first words: "tasks add" over "tasks".
         guard let command = commands
             .filter({ words.starts(with: $0.words) })
@@ -73,7 +76,7 @@ extension AgentApp {
         }
         var rest = Array(words.dropFirst(command.words.count))
         if rest.contains("--help") || rest.contains("-h") { return ["markdown": usage(command)] }
-        let launch = !rest.contains("--no-launch")
+        let launch = launch && !rest.contains("--no-launch")
         rest.removeAll { $0 == "--no-launch" }
         var values = try parse(rest, for: command)
         if let prepare { values = try prepare(command.name, values, true) }

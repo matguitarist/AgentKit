@@ -1,5 +1,15 @@
 # Fix log
 
+## 2026-12-09 `--json tasks list` opened the app
+
+Symptom: `thimble --json tasks list` or `benchlog --no-launch status` opened the app's window instead of printing the
+result, and the command line never returned.
+Cause: `AgentApp.run` treated any first word starting with "-" as a flag from macOS or Xcode
+(-NSDocumentRevisionsDebugMode) and returned nil to open the app, before removing its own `--json` and `--no-launch`.
+Fix: `run` removes `--json` and `--no-launch` from the whole line first, then looks at the first word; `perform`
+takes the launch choice.
+Rule: strip the flags you own before deciding a word belongs to someone else.
+
 ## 2026-12-09 A socket path too long opened the app and waited 10 seconds
 
 Symptom: with a socket path over 103 bytes the command line opened the app, then failed with "did not answer within

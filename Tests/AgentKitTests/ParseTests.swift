@@ -116,6 +116,23 @@ struct CLITests {
         #expect(Sample.app().run([], out: { _ in }, err: { _ in }) { _, _ in Data() } == nil)
     }
 
+    @Test func ourFlagsFirstStillRunTheCommand() {
+        var sent: [(JSONObject?, Bool)] = []
+        var printed: [String] = []
+        for arguments in [["--json", "status"], ["--no-launch", "status", "--json"], ["--json", "--no-launch", "status"]] {
+            let code = Sample.app().run(arguments, out: { printed.append($0) }, err: { _ in }) { request, launch in
+                sent.append((try JSONSerialization.jsonObject(with: request) as? JSONObject, launch))
+                return JSON.data(["ok": true, "result": ["items": 0]])
+            }
+            #expect(code == 0)
+        }
+        #expect(sent.map { $0.0?["command"] as? String } == ["status", "status", "status"])
+        #expect(sent.map(\.1) == [true, false, false])
+        #expect(printed == [#"{"items":0}"#, #"{"items":0}"#, #"{"items":0}"#])
+        // Help and version too.
+        #expect(Sample.app().run(["--json", "help"], out: { _ in }, err: { _ in }) { _, _ in Data() } == 0)
+    }
+
     @Test func noLaunchIsPassedOn() {
         var launched: Bool?
         _ = Sample.app().run(["status", "--no-launch"], out: { _ in }, err: { _ in }) { _, launch in
