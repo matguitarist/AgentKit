@@ -13,9 +13,11 @@ Shared rules for how every project is laid out and named:
   - `AgentCommand.swift`: `AgentCommand`, `AgentArgs`, `AgentError` and its exit codes, `JSON`, `AgentBinary`.
   - `AgentApp.swift`: one app's definition.
   - `AgentCLI.swift`: parsing, help, schemas, plain output.
+  - `AgentCompletions.swift`: automatic `zsh`, `bash`, and `fish` shell completion generation.
   - `AgentMCP.swift`: the MCP server over stdin and stdout.
-  - `AgentRouter.swift`: requests run in the app, behind its gate.
-  - `AgentSocket.swift`: the socket, both sides, and opening the app.
+  - `AgentRouter.swift`: sync and async requests run in the app, behind its gate and validation.
+  - `AgentSocket.swift`: client side, framing, timeouts, and opening the app.
+  - `AgentSocketListener.swift`: server listener and bounded concurrent worker pool.
 - `Tests/AgentKitTests/` Swift Testing, with a real socket in /tmp.
 
 ## Rules

@@ -17,24 +17,51 @@ extension AgentApp {
         }
     }
 
-    /// The answer to one message, or nil for a notification (no id) or a line that isn't JSON.
+    /// The answer to one message, or nil for a notification (no id) or an empty line.
     func answer(_ line: String, send: (Data, Bool) throws -> Data) -> String? {
         answer(line, send: { request, launch, _ in try send(request, launch) })
     }
 
     /// The answer to one message, with the way to the app given.
     func answer(_ line: String, send: Send) -> String? {
-        guard let message = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? JSONObject,
-              let id = message["id"] else { return nil }
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parsed: Any
+        do {
+            parsed = try JSONSerialization.jsonObject(with: Data(trimmed.utf8), options: [.fragmentsAllowed])
+        } catch {
+            return JSON.string([
+                "jsonrpc": "2.0",
+                "id": NSNull(),
+                "error": ["code": -32700, "message": "Parse error"],
+            ] as JSONObject)
+        }
+        guard let message = parsed as? JSONObject else {
+            return JSON.string([
+                "jsonrpc": "2.0",
+                "id": NSNull(),
+                "error": ["code": -32600, "message": "Invalid Request"],
+            ] as JSONObject)
+        }
+        // Notifications omit "id" entirely and receive no response.
+        guard let rawID = message["id"] else { return nil }
+        // In MCP / JSON-RPC 2.0, null or non-scalar ids are not valid request IDs.
+        guard Self.isValidRequestID(rawID) else {
+            return JSON.string([
+                "jsonrpc": "2.0",
+                "id": NSNull(),
+                "error": ["code": -32600, "message": "Invalid Request: id must be a string or number"],
+            ] as JSONObject)
+        }
         let method = message["method"] as? String ?? ""
         let params = message["params"] as? JSONObject ?? [:]
-        var reply: JSONObject = ["jsonrpc": "2.0", "id": id]
+        var reply: JSONObject = ["jsonrpc": "2.0", "id": rawID]
         switch method {
         case "initialize":
             reply["result"] = [
                 "protocolVersion": params["protocolVersion"] as? String ?? "2025-06-18",
                 "capabilities": ["tools": [:] as JSONObject],
-                "serverInfo": ["name": command, "version": "1.0"],
+                "serverInfo": ["name": command, "version": resolvedVersion],
                 "instructions": mcpInstructions,
             ] as JSONObject
         case "ping":
@@ -49,15 +76,36 @@ extension AgentApp {
         return JSON.string(reply)
     }
 
-    /// The command's MCP tool name: each space an `_`, each `_` doubled, so no two commands share a name and the
-    /// name leads back to its command: "tasks add" is "tasks_add", "tasks mark_done" is "tasks_mark__done".
-    public func toolName(for command: AgentCommand<Model>) -> String {
-        command.name.replacingOccurrences(of: "_", with: "__").replacingOccurrences(of: " ", with: "_")
+    private static func isValidRequestID(_ value: Any) -> Bool {
+        if value is String { return true }
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() { return true }
+        return false
     }
 
-    /// The command an MCP tool name stands for.
-    public func command(forTool name: String) -> AgentCommand<Model>? {
-        commands.first { toolName(for: $0) == name }
+    /// The command's MCP tool name: each space an `_`, each `_` doubled, non-`[a-zA-Z0-9_-]` characters sanitized,
+    /// and capped at 64 characters so it is always a valid MCP tool identifier.
+    public func toolName(for command: AgentCommand<Model>) -> String {
+        Self.sanitizedToolName(for: command.name)
+    }
+
+    static func sanitizedToolName(for commandName: String) -> String {
+        let encoded = commandName
+            .replacingOccurrences(of: "_", with: "__")
+            .replacingOccurrences(of: " ", with: "_")
+        var sanitized = ""
+        sanitized.reserveCapacity(min(encoded.count, 64))
+        for scalar in encoded.unicodeScalars {
+            let v = scalar.value
+            let valid = (v >= 0x30 && v <= 0x39) // 0-9
+                || (v >= 0x41 && v <= 0x5A)      // A-Z
+                || (v >= 0x61 && v <= 0x7A)      // a-z
+                || v == 0x5F                     // _
+                || v == 0x2D                     // -
+            sanitized.append(valid ? Character(scalar) : "_")
+        }
+        if sanitized.isEmpty { return "tool" }
+        if sanitized.count <= 64 { return sanitized }
+        return String(sanitized.prefix(55)) + "_" + StableHash.hex(commandName, length: 8)
     }
 
     private func tool(_ command: AgentCommand<Model>) -> JSONObject {
@@ -80,14 +128,13 @@ extension AgentApp {
             // stdin is the protocol here, so a file comes by its path.
             if let prepare { arguments = try prepare(name, arguments, false) }
             let reply = try send(JSON.data(["command": name, "args": arguments]), true, timeout(for: command))
-            let object = (try? JSONSerialization.jsonObject(with: reply) as? JSONObject) ?? [:]
-            let ok = object["ok"] as? Bool == true
-            return ["content": [["type": "text", "text": JSON.string(ok ? object["result"] ?? [:] : object["error"] ?? [:])]],
-                    "isError": !ok]
+            let result = try decodeReply(reply)
+            return ["content": [["type": "text", "text": JSON.string(result)]], "isError": false]
         } catch let error as AgentError {
             return ["content": [["type": "text", "text": JSON.string(error.json)]], "isError": true]
         } catch {
-            return ["content": [["type": "text", "text": error.localizedDescription]], "isError": true]
+            let wrapped = AgentError.invalid(error.localizedDescription)
+            return ["content": [["type": "text", "text": JSON.string(wrapped.json)]], "isError": true]
         }
     }
 }

@@ -20,7 +20,9 @@ struct SocketTests {
         defer { unlink(path) }
         let shelf = Shelf()
         let app = Sample.app(path: path)
-        #expect(AgentRouter(app: app, model: { shelf }).listen())
+        let router = AgentRouter(app: app, model: { shelf })
+        #expect(router.listen())
+        defer { router.stopListening() }
         let socket = app.socket
         // The command line blocks its thread, so it runs off the main actor, which answers.
         let reply = try await Task.detached {
@@ -36,6 +38,7 @@ struct SocketTests {
         defer { unlink(path) }
         let socket = AgentSocket(path: path, appName: "Shelf")
         #expect(socket.listen { _ in Data(#"{"ok":true,"result":"first"}"#.utf8) })
+        defer { socket.stopListening() }
         // Another copy of the app: same path, its own listener.
         let other = AgentSocket(path: path, appName: "Shelf")
         let second = await Task.detached { other.listen { _ in Data(#"{"ok":true,"result":"second"}"#.utf8) } }.value
@@ -49,6 +52,7 @@ struct SocketTests {
         defer { unlink(path) }
         let socket = AgentSocket(path: path, appName: "Shelf")
         #expect(socket.listen { _ in Data(#"{"ok":true}"#.utf8) })
+        defer { socket.stopListening() }
         // A second listen in the same app starts nothing.
         #expect(!socket.listen { _ in Data() })
         #expect(AgentSocket.listenerThreads(path) == 1)
@@ -167,6 +171,7 @@ struct SocketTests {
         #expect(FileManager.default.createFile(atPath: path, contents: nil))
         let socket = AgentSocket(path: path, appName: "Shelf")
         #expect(socket.listen { _ in Data(#"{"ok":true}"#.utf8) })
+        defer { socket.stopListening() }
         let reply = try await Task.detached { try socket.send(Data("{}".utf8), launch: false) }.value
         #expect(String(decoding: reply, as: UTF8.self).contains("ok"))
     }
@@ -210,5 +215,146 @@ struct SocketTests {
         #expect(test.suffix(5) == ["--args", "-ApplePersistenceIgnoreState", "YES", "-AppleLanguages", "(en)"])
         let release = AgentSocket(path: "/tmp/s.sock", appName: "Shelf", allowsTestCopies: false)
         #expect(release.openArguments(bundle: "/A.app", env: ["APP_STORE": "/tmp/x.store"]) == ["-g", "/A.app"])
+    }
+
+    @Test func readReplyStopsAtFirstNewlineIgnoringTrailingBytes() throws {
+        var pair: [Int32] = [-1, -1]
+        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        defer { close(pair[0]); close(pair[1]) }
+        let payload = Data("{\"ok\":true}\nextra trailing bytes".utf8)
+        let writeResult = AgentSocket.write(pair[1], payload)
+        #expect(writeResult.ok)
+        // Do NOT close pair[1] so we prove readReply stops immediately at '\n' instead of waiting for EOF/timeout.
+        let result = AgentSocket.readReply(pair[0], timeout: 1)
+        #expect(result == .message(Data("{\"ok\":true}\n".utf8)))
+    }
+
+    @Test func readReplyEnforcesOverallWallClockDeadline() async throws {
+        var pair: [Int32] = [-1, -1]
+        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        let readFD = pair[0]
+        let writeFD = pair[1]
+        defer { close(readFD); close(writeFD) }
+        // Drip 1 byte every 50 ms without a newline; overall 0.2 s deadline must still fire promptly.
+        let dripper = Task.detached {
+            for _ in 0..<20 {
+                var byte: UInt8 = UInt8(ascii: "x")
+                _ = Darwin.write(writeFD, &byte, 1)
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        let (result, elapsed) = await Task.detached {
+            let started = ContinuousClock.now
+            let outcome = AgentSocket.readReply(readFD, timeout: 0.2)
+            return (outcome, started.duration(to: .now))
+        }.value
+        dripper.cancel()
+        #expect(result == .timedOut)
+        #expect(elapsed < .seconds(0.8))
+    }
+
+    @Test func readReplyRejectsPayloadsOverCapInsteadOfTruncating() throws {
+        var pair: [Int32] = [-1, -1]
+        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        defer { close(pair[0]); close(pair[1]) }
+        let oversized = Data(repeating: UInt8(ascii: "a"), count: 2048) + Data("\n".utf8)
+        #expect(AgentSocket.write(pair[1], oversized).ok)
+        let result = AgentSocket.readReply(pair[0], timeout: 1, maxBytes: 1024)
+        #expect(result == .tooLarge)
+    }
+
+    @Test func subMicrosecondPositiveTimeoutClampsToOneMicrosecond() {
+        let tiny = AgentSocket.makeTimeval(1e-9)
+        #expect(tiny.tv_sec == 0)
+        #expect(tiny.tv_usec == 1)
+        let zero = AgentSocket.makeTimeval(0)
+        #expect(zero.tv_sec == 0 && zero.tv_usec == 0)
+        let normal = AgentSocket.makeTimeval(1.25)
+        #expect(normal.tv_sec == 1 && normal.tv_usec == 250_000)
+    }
+
+    @Test func standardPathFallsBackDeterministicallyWhenOver103Bytes() {
+        let deep = FileManager.default.temporaryDirectory
+            .appending(path: String(repeating: "very-long-segment-", count: 8))
+        let p1 = AgentSocket.standardPath(folder: deep, allowsOverrides: false, env: [:])
+        let p2 = AgentSocket.standardPath(folder: deep, allowsOverrides: false, env: [:])
+        #expect(p1 == p2)
+        #expect(p1.utf8.count <= AgentSocket.maxPathBytes)
+        #expect(throws: Never.self) { _ = try AgentSocket.address(p1) }
+    }
+
+    @Test func sendAutoLaunchRetriesOnAppUnavailableJSONReply() async throws {
+        let path = Sample.socketPath()
+        defer { unlink(path) }
+        let app = Sample.app(path: path)
+        let shelf = Shelf()
+        let ready = Counter()
+        let router = AgentRouter(app: app, model: { ready.value >= 2 ? shelf : nil })
+        defer { router.stopListening() }
+        let launched = Counter()
+        let socket = app.socket
+        let reply = try await Task.detached {
+            try socket.send(JSON.data(["command": "status"]), launch: true, timeout: 2,
+                            retryInterval: 0.05, maxRetries: 20) {
+                launched.add()
+                // App starts listening immediately, before its model is ready.
+                _ = socket.listen { request in
+                    ready.add()
+                    return router.handle(request)
+                }
+            }
+        }.value
+        #expect(launched.value == 1)
+        #expect(ready.value >= 2)
+        let object = try #require(try JSONSerialization.jsonObject(with: reply) as? JSONObject)
+        #expect(object["ok"] as? Bool == true)
+    }
+
+    @Test func fatalAcceptErrorCleansUpRegistryAndSocketFile() async throws {
+        let path = Sample.socketPath()
+        defer { unlink(path) }
+        let socket = AgentSocket(path: path, appName: "Shelf")
+        let started = socket.listen(handle: { _ in Data() }, accept: { _ in (-1, EBADF) })
+        #expect(started)
+        // Trigger poll -> accept by connecting once.
+        let client = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        defer { close(client) }
+        var address = try AgentSocket.address(path)
+        _ = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(client, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        for _ in 0..<40 {
+            if AgentSocket.listenerThreads(path) == 0 && !FileManager.default.fileExists(atPath: path) { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(AgentSocket.listenerThreads(path) == 0)
+        #expect(!FileManager.default.fileExists(atPath: path))
+    }
+
+    @Test func burstOfMoreThan16ConcurrentRequestsAllSucceed() async throws {
+        let path = Sample.socketPath()
+        defer { unlink(path) }
+        let socket = AgentSocket(path: path, appName: "Shelf")
+        #expect(socket.listenAsync { request in
+            try? await Task.sleep(for: .milliseconds(20))
+            return request
+        })
+        defer { socket.stopListening() }
+        let count = 24
+        let replies = try await withThrowingTaskGroup(of: Int.self) { group in
+            for i in 0..<count {
+                group.addTask {
+                    let data = try socket.send(JSON.data(["n": i]), launch: false, timeout: 5)
+                    let obj = try JSONSerialization.jsonObject(with: data) as? JSONObject
+                    return obj?["n"] as? Int ?? -1
+                }
+            }
+            var received = Set<Int>()
+            for try await value in group { received.insert(value) }
+            return received
+        }
+        #expect(replies == Set(0..<count))
     }
 }

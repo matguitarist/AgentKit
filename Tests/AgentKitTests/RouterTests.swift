@@ -104,6 +104,79 @@ struct RouterTests {
         let router = AgentRouter(app: Sample.app(), model: { shelf })
         #expect(code(try reply(router, ["command": "items show", "args": ["id": "Bread"]])) == "not_found")
     }
+
+    @Test func routerEnforcesValidationAtTheServerBoundary() throws {
+        let router = AgentRouter(app: Sample.app(), model: { shelf })
+        // Unknown option is refused even on a direct socket call.
+        #expect(code(try reply(router, ["command": "items add", "args": ["title": "Milk", "colour": "red"]])) == "usage")
+        // `yes` on a non-destructive command is refused.
+        #expect(code(try reply(router, ["command": "items add", "args": ["title": "Milk", "yes": true]])) == "usage")
+        // Bad integer and bad boolean are refused before running the command.
+        #expect(code(try reply(router, ["command": "items list", "args": ["limit": "lots"]])) == "usage")
+        #expect(code(try reply(router, ["command": "items add", "args": ["title": "Milk", "starred": "maybe"]])) == "usage")
+        #expect(shelf.items.isEmpty)
+    }
+
+    @Test func routerDeinitStopsListeningWithoutRetainCycle() {
+        let path = Sample.socketPath()
+        defer { unlink(path) }
+        weak var weakRouter: AgentRouter<Shelf>?
+        do {
+            let router = AgentRouter(app: Sample.app(path: path), model: { shelf })
+            weakRouter = router
+            #expect(router.listen())
+            #expect(AgentSocket.listenerThreads(path) == 1)
+            #expect(FileManager.default.fileExists(atPath: path))
+        }
+        #expect(weakRouter == nil)
+        #expect(AgentSocket.listenerThreads(path) == 0)
+        #expect(!FileManager.default.fileExists(atPath: path))
+    }
+
+    @Test func asyncCommandExecutesViaHandleAsyncAndOverSocket() async throws {
+        var app = Sample.app()
+        app.commands.append(AgentCommand(
+            name: "items sync",
+            summary: "Async sync.",
+            params: [.init(name: "tag", required: true, help: "tag name")],
+            example: "shelf items sync --tag fresh"
+        ) { args, shelf in
+            try await Task.sleep(for: .milliseconds(20))
+            let tag = try args.required("tag")
+            shelf.items.append("synced:\(tag)")
+            return ["synced": tag]
+        })
+        let router = AgentRouter(app: app, model: { shelf }, aroundAsync: { shelf, run in
+            let prev = shelf.actor
+            shelf.actor = "async-cli"
+            defer { shelf.actor = prev }
+            let result = try await run()
+            shelf.actors.append(shelf.actor)
+            return result
+        })
+        // Sync handle refuses async command cleanly.
+        let syncReply = try reply(router, ["command": "items sync", "args": ["tag": "a"]])
+        #expect(code(syncReply) == "invalid")
+        // Async handle runs it and applies aroundAsync.
+        let raw = await router.handleAsync(JSON.data(["command": "items sync", "args": ["tag": "a"]]))
+        let asyncReply = try #require(try JSONSerialization.jsonObject(with: raw) as? JSONObject)
+        #expect(asyncReply["ok"] as? Bool == true)
+        #expect((asyncReply["result"] as? JSONObject)?["synced"] as? String == "a")
+        #expect(shelf.actors == ["async-cli"])
+
+        // End-to-end over the Unix socket without deadlocking MainActor.
+        defer { unlink(app.socket.path) }
+        #expect(router.listen())
+        defer { router.stopListening() }
+        let socket = app.socket
+        let wireReply = try await Task.detached {
+            try socket.send(JSON.data(["command": "items sync", "args": ["tag": "b"]]), launch: false)
+        }.value
+        let wireObject = try #require(try JSONSerialization.jsonObject(with: wireReply) as? JSONObject)
+        #expect(wireObject["ok"] as? Bool == true)
+        #expect((wireObject["result"] as? JSONObject)?["synced"] as? String == "b")
+        #expect(shelf.items == ["synced:a", "synced:b"])
+    }
 }
 
 struct MCPTests {
@@ -205,6 +278,79 @@ struct MCPTests {
 
     @Test func notificationsGetNoAnswer() {
         #expect(app.answer(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) { _, _ in Data() } == nil)
-        #expect(app.answer("not json") { _, _ in Data() } == nil)
+        #expect(app.answer("   ") { _, _ in Data() } == nil)
+    }
+
+    @Test func malformedJSONReturnsParseErrorAndNullIDReturnsInvalidRequest() throws {
+        let parseLine = try #require(app.answer("not json") { _, _ in Data() })
+        let parseReply = try #require(try JSONSerialization.jsonObject(with: Data(parseLine.utf8)) as? JSONObject)
+        #expect((parseReply["error"] as? JSONObject)?["code"] as? Int == -32700)
+        #expect(parseReply["id"] is NSNull)
+
+        var called = false
+        let nullIDLine = try #require(app.answer(#"{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"status"}}"#) { _, _ in
+            called = true
+            return Data()
+        })
+        let nullIDReply = try #require(try JSONSerialization.jsonObject(with: Data(nullIDLine.utf8)) as? JSONObject)
+        #expect((nullIDReply["error"] as? JSONObject)?["code"] as? Int == -32600)
+        #expect(!called)
+
+        let arrayLine = try #require(app.answer("[1,2,3]") { _, _ in Data() })
+        let arrayReply = try #require(try JSONSerialization.jsonObject(with: Data(arrayLine.utf8)) as? JSONObject)
+        #expect((arrayReply["error"] as? JSONObject)?["code"] as? Int == -32600)
+    }
+
+    @Test func initializeExposesConfiguredAppVersion() throws {
+        var versioned = Sample.app()
+        versioned.appVersion = "3.2.0"
+        let line = try #require(versioned.answer(JSON.string(["jsonrpc": "2.0", "id": 1, "method": "initialize"])) { _, _ in Data() })
+        let reply = try #require(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? JSONObject)
+        let info = try #require((reply["result"] as? JSONObject)?["serverInfo"] as? JSONObject)
+        #expect(info["version"] as? String == "3.2.0")
+    }
+
+    @Test func mcpErrorsHaveUnifiedJSONShapeIncludingAppErrorsAndInvalidReplies() throws {
+        // App-returned error
+        let appErrReply = try message(["jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                                       "params": ["name": "status"]]) { _, _ in
+            JSON.data(AgentError.locked("Shelf is locked").json)
+        }
+        let appErrResult = try #require(appErrReply["result"] as? JSONObject)
+        #expect(appErrResult["isError"] as? Bool == true)
+        let appErrText = try #require((appErrResult["content"] as? [JSONObject])?.first?["text"] as? String)
+        let appErrJSON = try #require(try JSONSerialization.jsonObject(with: Data(appErrText.utf8)) as? JSONObject)
+        #expect(appErrJSON["ok"] as? Bool == false)
+        #expect((appErrJSON["error"] as? JSONObject)?["code"] as? String == "locked")
+
+        // Empty / invalid app reply produces a clear structured error
+        for badReply in [Data(), Data("not-json".utf8), Data(#"{"weird":1}"#.utf8)] {
+            let reply = try message(["jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                                     "params": ["name": "status"]]) { _, _ in badReply }
+            let result = try #require(reply["result"] as? JSONObject)
+            #expect(result["isError"] as? Bool == true)
+            let text = try #require((result["content"] as? [JSONObject])?.first?["text"] as? String)
+            let parsed = try #require(try JSONSerialization.jsonObject(with: Data(text.utf8)) as? JSONObject)
+            #expect(parsed["ok"] as? Bool == false)
+            #expect((parsed["error"] as? JSONObject)?["code"] as? String == "invalid")
+        }
+    }
+
+    @Test func toolNamesAreSanitizedAndCappedAt64CharsWithO1Lookup() throws {
+        var custom = Sample.app()
+        let longPrefix = String(repeating: "a", count: 65)
+        custom.commands += [
+            AgentCommand(name: "api/v1:fetch!café", summary: "Special chars.", example: "shelf api") { _, _ in "ok" },
+            AgentCommand(name: longPrefix + "1", summary: "Long 1.", example: "shelf long1") { _, _ in "1" },
+            AgentCommand(name: longPrefix + "2", summary: "Long 2.", example: "shelf long2") { _, _ in "2" },
+        ]
+        let validRegex = /^[a-zA-Z0-9_-]{1,64}$/
+        var seen = Set<String>()
+        for cmd in custom.commands {
+            let name = custom.toolName(for: cmd)
+            #expect(name.wholeMatch(of: validRegex) != nil, "invalid tool name: \(name)")
+            #expect(seen.insert(name).inserted, "duplicate tool name: \(name)")
+            #expect(custom.command(forTool: name)?.name == cmd.name)
+        }
     }
 }

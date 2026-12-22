@@ -14,5 +14,7 @@ jobs:
         run: swift --version
       - name: Build
         run: swift build
+      - name: Build release
+        run: swift build -c release
       - name: Tests
         run: swift test

@@ -36,6 +36,8 @@ public struct AgentCommand<Model>: Sendable {
     public var timeout: TimeInterval?
     /// Runs inside the app, on the main actor, with its model, like a button in the window.
     public var run: @MainActor @Sendable (AgentArgs, Model) throws -> Any
+    /// Optional async handler so long-running commands can `await` without freezing the app's UI.
+    public var runAsync: (@MainActor @Sendable (AgentArgs, Model) async throws -> Any)?
 
     public init(name: String, summary: String, params: [Param] = [], example: String, readOnly: Bool = false,
                 destructive: Bool = false, timeout: TimeInterval? = nil,
@@ -48,6 +50,24 @@ public struct AgentCommand<Model>: Sendable {
         self.destructive = destructive
         self.timeout = timeout
         self.run = run
+        self.runAsync = nil
+    }
+
+    @_disfavoredOverload
+    public init(name: String, summary: String, params: [Param] = [], example: String, readOnly: Bool = false,
+                destructive: Bool = false, timeout: TimeInterval? = nil,
+                runAsync: @escaping @MainActor @Sendable (AgentArgs, Model) async throws -> Any) {
+        self.name = name
+        self.summary = summary
+        self.params = params
+        self.example = example
+        self.readOnly = readOnly
+        self.destructive = destructive
+        self.timeout = timeout
+        self.run = { _, _ in
+            throw AgentError.invalid("command \"\(name)\" is async and must be run asynchronously")
+        }
+        self.runAsync = runAsync
     }
 
     /// The command's words: ["tasks", "add"].
@@ -212,9 +232,9 @@ public enum JSON {
 }
 
 public enum AgentBinary {
-    /// The app's binary, with the ~/.local/bin link followed. Run from PATH, argv[0] is only the command's name, so
-    /// ask the system for the full path.
-    public static var url: URL {
+    /// The app's binary, with the ~/.local/bin link followed. Cached once per process; run from PATH, argv[0] is
+    /// only the command's name, so ask the system for the full path.
+    public static let url: URL = {
         var size: UInt32 = 0
         _NSGetExecutablePath(nil, &size)
         var buffer = [CChar](repeating: 0, count: Int(size))
@@ -222,11 +242,25 @@ public enum AgentBinary {
             ? String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
             : CommandLine.arguments[0]
         return URL(fileURLWithPath: path).resolvingSymlinksInPath()
-    }
+    }()
 
     /// The .app the binary is in, or nil when it runs outside one (a test, `swift run`).
-    public static var bundle: URL? {
+    public static let bundle: URL? = {
         let bundle = url.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         return bundle.pathExtension == "app" ? bundle : nil
+    }()
+}
+
+/// Deterministic 64-bit FNV-1a hash as lowercase hex, shared by fallback socket paths and long MCP tool names.
+enum StableHash {
+    static func hex(_ string: String, length: Int = 16) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in string.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        let full = String(hash, radix: 16)
+        let padded = String(repeating: "0", count: max(0, 16 - full.count)) + full
+        return String(padded.prefix(length))
     }
 }

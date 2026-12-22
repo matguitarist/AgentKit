@@ -63,6 +63,37 @@ struct ParseTests {
         #expect(try #require(throws: AgentError.self) { try args.int("count", default: 0) }.message.hasPrefix("<count> must be"))
         #expect(try #require(throws: AgentError.self) { try AgentArgs(values: [:]).required("title") }.message == "missing --title")
     }
+
+    @Test func equalsOptionValuesAndEndOfOptionsWork() throws {
+        #expect(try app.parse(["--title=Milk", "--starred=false"], for: command("items add")) == ["title": "Milk", "starred": "false"])
+        #expect(try app.parse(["--title=a=b=c"], for: command("items add")) == ["title": "a=b=c"])
+        #expect(try app.parse(["--limit=12"], for: command("items list")) == ["limit": "12"])
+        #expect(try app.parse(["--", "--json"], for: command("items show")) == ["id": "--json"])
+        #expect(try app.parse(["--", "-h"], for: command("items show")) == ["id": "-h"])
+        #expect(try app.parse(["--", "--unknown"], for: command("items show")) == ["id": "--unknown"])
+    }
+
+    @Test func yesAcceptsExplicitFalseAndZero() throws {
+        #expect(try app.parse(["Milk", "--yes", "false"], for: command("items delete")) == ["id": "Milk", "yes": "false"])
+        #expect(try app.parse(["Milk", "--yes", "0"], for: command("items delete")) == ["id": "Milk", "yes": "0"])
+        #expect(try app.parse(["Milk", "--yes=false"], for: command("items delete")) == ["id": "Milk", "yes": "false"])
+        #expect(try app.parse(["--yes", "false", "Milk"], for: command("items delete")) == ["id": "Milk", "yes": "false"])
+        #expect(throws: AgentError.self) { try app.parse(["Milk", "--yes=maybe"], for: command("items delete")) }
+    }
+
+    @Test func booleanFlagsDoNotStealRequiredPositionals() throws {
+        for literal in ["0", "1", "yes", "no"] {
+            #expect(try app.parse(["--yes", literal], for: command("items delete")) == ["yes": "true", "id": literal])
+        }
+        // With an explicit inline boolean value, the positional still receives the literal.
+        #expect(try app.parse(["--yes=false", "0"], for: command("items delete")) == ["yes": "false", "id": "0"])
+    }
+
+    @Test func emptyStringOptionValuesAreHandledCleanly() throws {
+        #expect(try app.parse(["--title", "Milk", "--starred", ""], for: command("items add")) == ["title": "Milk", "starred": ""])
+        #expect(try app.parse(["--title", ""], for: command("items add")) == ["title": ""])
+        #expect(try app.parse(["--title="], for: command("items add")) == ["title": ""])
+    }
 }
 
 struct HelpTests {
@@ -79,6 +110,19 @@ struct HelpTests {
         let usage = app.usage(try #require(app.command(named: "items delete")))
         #expect(usage.contains("shelf items delete <id> [--yes]"))
         #expect(usage.contains("Example: shelf items delete Milk --yes"))
+    }
+
+    @Test func usageDoesNotTruncateLongOptionNames() {
+        let longCommand = AgentCommand<Shelf>(
+            name: "items archive",
+            summary: "Archive items.",
+            params: [.init(name: "include-archived-items", kind: .boolean, help: "include already archived items")],
+            example: "shelf items archive --include-archived-items",
+            destructive: true
+        ) { _, _ in [:] as JSONObject }
+        let usage = app.usage(longCommand)
+        #expect(usage.contains("--include-archived-items  include already archived items"))
+        #expect(usage.contains("--yes"))
     }
 
     @Test func schemaMarksRequiredAndYes() throws {
@@ -194,5 +238,62 @@ struct CLITests {
             return JSON.data(["ok": true, "result": [:] as JSONObject])
         }
         #expect((sent?["args"] as? [String: String])?["title"] == "from stdin")
+    }
+
+    @Test func globalFlagsAsOptionValuesAreNotStrippedOrIntercepted() throws {
+        let app = Sample.app()
+        for value in ["--json", "-h", "--help", "--no-launch"] {
+            var sent: JSONObject?
+            var launched: Bool?
+            var printed: [String] = []
+            let code = app.run(["items", "add", "--title", value], out: { printed.append($0) }, err: { _ in }) { request, launch in
+                sent = try JSONSerialization.jsonObject(with: request) as? JSONObject
+                launched = launch
+                return JSON.data(["ok": true, "result": ["title": value]])
+            }
+            #expect(code == 0, "failed for value \(value)")
+            #expect((sent?["args"] as? [String: String])?["title"] == value)
+            #expect(launched == true)
+            #expect(printed == ["title: \(value)"])
+        }
+        // After `--`, global flags are treated as positional values too.
+        var sentPositional: JSONObject?
+        let code = app.run(["items", "show", "--", "--json"], out: { _ in }, err: { _ in }) { request, _ in
+            sentPositional = try JSONSerialization.jsonObject(with: request) as? JSONObject
+            return JSON.data(["ok": true, "result": ["title": "--json"]])
+        }
+        #expect(code == 0)
+        #expect((sentPositional?["args"] as? [String: String])?["id"] == "--json")
+    }
+
+    @Test func completionsGenerateScriptsForZshBashAndFish() throws {
+        let app = Sample.app()
+        for (shell, marker) in [("zsh", "#compdef shelf"), ("bash", "complete -F _shelf_completions shelf"), ("fish", "complete -c shelf")] {
+            var printed: [String] = []
+            let code = app.run(["completions", shell], out: { printed.append($0) }, err: { _ in }) { _, _ in
+                Issue.record("completions should not contact the app")
+                return Data()
+            }
+            #expect(code == 0)
+            let script = try #require(printed.first)
+            #expect(script.contains(marker))
+            #expect(script.contains("items"))
+            #expect(script.contains("title"))
+        }
+        var errors: [String] = []
+        let badCode = app.run(["completions", "powershell"], out: { _ in }, err: { errors.append($0) }) { _, _ in Data() }
+        #expect(badCode == 2)
+        #expect(errors.first?.contains("unsupported shell") == true)
+    }
+
+    @Test func versionReportsConfiguredAppVersion() {
+        var app = Sample.app()
+        app.appVersion = "2.4.1"
+        var plain: [String] = []
+        #expect(app.run(["--version"], out: { plain.append($0) }, err: { _ in }) { _, _ in Data() } == 0)
+        #expect(plain == ["shelf 2.4.1"])
+        var jsonOut: [String] = []
+        #expect(app.run(["version", "--json"], out: { jsonOut.append($0) }, err: { _ in }) { _, _ in Data() } == 0)
+        #expect(jsonOut == [#"{"version":"2.4.1"}"#])
     }
 }
