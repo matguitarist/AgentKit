@@ -14,7 +14,7 @@ macOS 14 ou plus récent. Sans SwiftUI.
 ## L’ajouter à une app
 
 ```swift
-.package(url: "https://github.com/matguitarist/AgentKit", from: "0.2.0"),
+.package(url: "https://github.com/matguitarist/AgentKit", from: "0.3.0"),
 // dans la cible de l’app :
 .product(name: "AgentKit", package: "AgentKit"),
 ```
