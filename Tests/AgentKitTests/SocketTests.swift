@@ -119,18 +119,18 @@ struct SocketTests {
         let path = Sample.socketPath()
         defer { unlink(path) }
         let socket = AgentSocket(path: path, appName: "Shelf")
-        #expect(socket.listen { _ in Thread.sleep(forTimeInterval: 3); return Data(#"{"ok":true}"#.utf8) })
+        #expect(socket.listen { _ in Thread.sleep(forTimeInterval: 1); return Data(#"{"ok":true}"#.utf8) })
         defer { socket.stopListening() }
-        let started = Date()
-        let error = await Task.detached { () -> AgentError? in
-            do { _ = try socket.send(Data("{}".utf8), launch: false, timeout: 0.3); return nil } catch { return error as? AgentError }
+        // Timed inside the task: on a busy CI machine the task itself can wait a second for a thread.
+        let (error, elapsed) = await Task.detached { () -> (AgentError?, Duration) in
+            let started = ContinuousClock.now
+            do { _ = try socket.send(Data("{}".utf8), launch: false, timeout: 0.3); return (nil, .now - started) } catch { return (error as? AgentError, .now - started) }
         }.value
         #expect(error?.code == "timeout", "\(String(describing: error))")
         #expect(error?.message.contains("Shelf did not answer within 0.3 seconds") == true, "\(String(describing: error))")
-        // It gave up before the answer came. The margin is wide: GitHub's runners can be slow.
-        #expect(Date().timeIntervalSince(started) < 2.8)
+        #expect(elapsed < .seconds(0.95), "it waited for the answer, which takes a second")
         // Waiting long enough gets the answer.
-        let reply = try await Task.detached { try socket.send(Data("{}".utf8), launch: false, timeout: 20) }.value
+        let reply = try await Task.detached { try socket.send(Data("{}".utf8), launch: false, timeout: 5) }.value
         #expect(String(decoding: reply, as: UTF8.self).contains("ok"))
     }
 
